@@ -8,7 +8,7 @@
 import type { Board, GameState, PortSlot } from '../state.js';
 import type { Building, PlayerColor, ResourceCount } from '../types.js';
 import type { DevCardEntry } from '../state.js';
-import { scoreOf, allScores } from './score.js';
+import { allScores } from './score.js';
 import { RESOURCES } from '../types.js';
 
 export interface PublicTile {
@@ -95,6 +95,7 @@ export function viewFor(board: Board, state: GameState, viewer: number): PlayerV
     };
   });
 
+  const scores = allScores(state, viewer);
   const players: PublicPlayer[] = state.players.map((p) => ({
     index: p.index,
     name: p.name,
@@ -102,7 +103,7 @@ export function viewFor(board: Board, state: GameState, viewer: number): PlayerV
     handSize: handSize(p.resources),
     devCardCount: p.devCards.length,
     playedKnights: p.playedKnights,
-    score: scoreOf(state, p.index),
+    score: scores[p.index]!,
   }));
 
   const subject = state.players[viewer];
@@ -115,7 +116,7 @@ export function viewFor(board: Board, state: GameState, viewer: number): PlayerV
     handSize: handSize(subject.resources),
     devCardCount: subject.devCards.length,
     playedKnights: subject.playedKnights,
-    score: scoreOf(state, viewer),
+    score: scores[viewer]!,
     resources: { ...subject.resources },
     devCards: subject.devCards.map((e) => ({ ...e })),
   };
@@ -137,7 +138,7 @@ export function viewFor(board: Board, state: GameState, viewer: number): PlayerV
 
     players,
     me,
-    scores: allScores(state),
+    scores,
 
     longestRoad: state.longestRoad ? { ...state.longestRoad } : null,
     largestArmy: state.largestArmy ? { ...state.largestArmy } : null,

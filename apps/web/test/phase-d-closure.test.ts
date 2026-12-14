@@ -262,7 +262,7 @@ describe('UL-UX08 · A-8 S0–S8 状态迁移表（S1 不停留 / S3 超时按 S
       lock.mockImplementation(() => new Promise<void>(() => {})); // 既不 resolve 也不 reject
       panels.setInGame(true);
       expect(mode()).toBe('css');
-      fire(el('btn-orientation'), 'click', {});
+      fire(el('portrait-landscape'), 'click', {});
       await flush();
       expect(mode()).toBe('css');                    // S3 仍保持自转、不闪
       expect(lock).toHaveBeenCalledTimes(1);
@@ -277,7 +277,7 @@ describe('UL-UX08 · A-8 S0–S8 状态迁移表（S1 不停留 / S3 超时按 S
 
   it('S4 锁定成功但视口仍竖屏不撤自转；视口真变横屏才 S7 还原', async () => {
     panels.setInGame(true);
-    fire(el('btn-orientation'), 'click', {});
+    fire(el('portrait-landscape'), 'click', {});
     await flush();
     expect(mode()).toBe('css');                    // 不假装成功（防 lock 假成功）
     setOrientation(false);

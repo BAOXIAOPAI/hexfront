@@ -124,7 +124,36 @@ describe('交易报价（阶段 C：ID + 快照）', () => {
     expect(room.game!.players[1]!.resources.wood).toBe(3);
   });
 
-  it('清洗非法资源字段，全空则拒绝建价', () => {
+  it('房间入口拒绝含非法数量的整袋，不取整、不产生冷却或状态变化', () => {
+    const { room, a } = ready();
+    const before = structuredClone(room.game);
+    const seq = room.version;
+    for (const bag of [undefined, null, [], new Date(), Object.create({ wood: 1 }),
+      { wood: 1, brick: undefined }, { wood: 1, ore: -1 }, { ore: 1.5 }, { wood: NaN }, { ore: Infinity }]) {
+      expect(room.makeOffer(0, 1, bag, { sheep: 1 })).toMatchObject({ ok: false, reason: 'BAD_OFFER' });
+      expect(room.makeOffer(0, 1, { sheep: 1 }, bag)).toMatchObject({ ok: false, reason: 'BAD_OFFER' });
+      expect(room.command(0, { type: 'DISCARD', seat: 0, resources: bag }, 'invalid'))
+        .toMatchObject({ ok: false, reason: 'BAD_MESSAGE' });
+    }
+    expect(a.rejects.at(-1)).toMatchObject({ rid: 'invalid', reason: 'BAD_MESSAGE' });
+    expect(room.offerSnapshot).toMatchObject({ offers: [], nextSendAt: {} });
+    expect(room.game).toEqual(before);
+    expect(room.version).toBe(seq);
+  });
+
+  it('未获接受的有效报价也不能用普通命令成交', () => {
+    const { room } = ready();
+    const id = idOf(room.makeOffer(0, 1, { wood: 2 }, { wheat: 1 }));
+    const before = structuredClone(room.game);
+    expect(room.command(0, {
+      type: 'TRADE_PLAYER', seat: 0, withPlayer: 1, give: { wood: 2 }, get: { wheat: 1 },
+    })).toMatchObject({ ok: false, reason: 'OFFER_FORBIDDEN' });
+    expect(room.game).toEqual(before);
+    expect(room.acceptOffer(1, id).ok).toBe(true);
+    expect(room.game!.players[0]!.resources.wood).toBe(1);
+  });
+
+  it('拒绝非法资源字段', () => {
     const { room } = ready();
     const out = room.makeOffer(0, 1, { wood: -5, gold: 3 } as never, {});
     expect(out.ok).toBe(false);
@@ -197,20 +226,30 @@ describe('入座', () => {
     expect(room.start(0, room.lobbyConfig().configVersion)).toEqual({ ok: false, reason: 'NOT_ENOUGH_PLAYERS' });
   });
 
-  it('同名重连回到原座位', () => {
-    const room = new Room('r', { ...FIXTURE_ROOM_OPTIONS, capacity: 4 });
-    const a = new FakeSocket();
-    expect(room.join('甲', a).ok).toBe(true);
+  it('同名重连必须持有原座位凭证，其他座位的凭证无效', () => {
+    const room = new Room('r', { ...FIXTURE_ROOM_OPTIONS, capacity: 2 });
+    const first = room.join('甲', new FakeSocket());
+    const other = room.join('乙', new FakeSocket());
+    if (!first.ok || !other.ok) throw new Error('入座失败');
+    driveSetup(room);
+    room.game!.players[0]!.resources.wood = 7;
     room.leave(0);
-    expect(room.connectedCount).toBe(0);
+    const denied = new FakeSocket();
+    for (const token of [undefined, '', other.reconnectToken]) {
+      expect(room.join(' 甲 ', denied, token)).toEqual({ ok: false, reason: 'NAME_TAKEN' });
+    }
+    room.sync();
+    expect(denied.sent).toEqual([]);
+    expect(room.connectedCount).toBe(1);
 
-    const again = room.join('甲', new FakeSocket());
+    const again = room.join('甲', new FakeSocket(), first.reconnectToken);
+    if (again.ok) expect(again.view?.me.resources.wood).toBe(7);
     expect(again.ok).toBe(true);
     if (again.ok) {
       expect(again.seat).toBe(0);
       expect(again.reclaimed).toBe(true);
     }
-    expect(room.playerCount).toBe(1);
+    expect(room.playerCount).toBe(2);
   });
 
   it('同名但原座位在线时不允许顶号', () => {

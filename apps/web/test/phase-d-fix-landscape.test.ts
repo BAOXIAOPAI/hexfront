@@ -56,7 +56,6 @@ function mainCopy() { return doc.getElementById('landscape-hint-main')!; }
 function statusLine() { return doc.getElementById('landscape-hint-status')!; }
 function toast() { return doc.getElementById('toast')!; }
 function clickLandscape(): void { fire(landscapeBtn(), 'click', {}); }
-function clickOptionalEntry(): void { fire(doc.getElementById('btn-orientation')!, 'click', {}); }
 
 beforeEach(() => {
   doc = new MiniDocument(HTML);
@@ -93,7 +92,7 @@ describe('可选系统横屏增强（C7）与 C1–C3 文案', () => {
   it('静态结构：旧 DOM id 全保留、正立提示层默认隐藏、C2 主副句就位', () => {
     for (const id of ['portrait-gate', 'portrait-landscape', 'portrait-hint',
       'portrait-dismiss', 'portrait-help', 'portrait-status', 'landscape-hud',
-      'landscape-exit', 'landscape-resume', 'btn-orientation']) {
+      'landscape-exit', 'landscape-resume']) {
       expect(doc.getElementById(id), `缺少 #${id}`).toBeTruthy();
     }
     expect(landscapeBtn().textContent).toContain('尝试系统横屏（可选）');
@@ -119,8 +118,8 @@ describe('可选系统横屏增强（C7）与 C1–C3 文案', () => {
     expect(hud().classList.contains('hidden')).toBe(true);
   });
 
-  it('C7 可选入口：真实点击先请求全屏，再锁定 landscape，不消费游戏点击', async () => {
-    clickOptionalEntry();
+  it('历史竖屏入口：真实点击先请求全屏，再锁定 landscape，不消费游戏点击', async () => {
+    clickLandscape();
     expect(requestFullscreen).toHaveBeenCalledTimes(1);
     await flush();
     expect(lock).toHaveBeenCalledWith('landscape');
@@ -237,10 +236,10 @@ describe('ULS · S0–S8 状态机（真实 Panels + 真实 click / 方向事件
     expect(HINT_COPY.main).toContain('向左');
     expect(HINT_COPY.unsupported).toContain('向左');
     expect(panels.landscapeRotation).toBe(90);
-    // 不新增第二个方向入口：帮助面板没有翻转按钮，方向说明改为「转回来重来一次」
+    // 阶段三只保留桌面帮助，历史转向提示仍由正立层负责。
     panels.open('help');
     expect(doc.getElementById('drawer-body')!.querySelector('[data-act="landscape-flip"]')).toBeNull();
-    expect(doc.getElementById('extra-panel')!.textContent).toContain('转反了就把手机转回来');
+    expect(doc.getElementById('extra-panel')!.textContent).not.toMatch(/手机|转向|横屏|竖屏/);
     expect(shellEl().dataset.landscapeDir).toBe('cw');
   });
 
@@ -330,7 +329,7 @@ describe('ULS · S0–S8 状态机（真实 Panels + 真实 click / 方向事件
     expect(mode()).toBe('css');
   });
 
-  it('C5 恢复入口：正立层按钮 + 帮助面板都能回到 css，且不重复叠加提示', () => {
+  it('C5 正立层保留恢复入口，桌面帮助不再提供转向操作', () => {
     panels.setInGame(true);
     fire(doc.getElementById('landscape-exit')!, 'click', {});
     expect(mode()).toBe('off');
@@ -341,13 +340,13 @@ describe('ULS · S0–S8 状态机（真实 Panels + 真实 click / 方向事件
     expect(hud().classList.contains('lh-settled')).toBe(true);
     fire(doc.getElementById('landscape-exit')!, 'click', {});
     panels.open('help');
-    const resume = doc.getElementById('drawer-body')!.querySelector('[data-act="landscape-resume"]')!;
-    expect(resume.textContent).toContain('重新铺成横屏');
-    fire(resume, 'click', {});
+    const drawer = doc.getElementById('drawer-body')!;
+    expect(drawer.querySelector('[data-act="landscape-resume"]')).toBeNull();
+    expect(drawer.querySelector('[data-act="landscape-exit"]')).toBeNull();
+    panels.close();
+    fire(doc.getElementById('landscape-resume')!, 'click', {});
     expect(mode()).toBe('css');
     expect(panels.landscapeRotation).toBe(90);
-    // 帮助面板也有出口（提示淡出后可达），且不带技术黑话
-    expect(doc.getElementById('drawer-body')!.querySelector('[data-act="landscape-exit"]')).toBeTruthy();
   });
 
   it('回归 UL-UX09/10：提示淡出前退出再恢复，转向提示不得复活（shows 恒 ≤1）', () => {
@@ -699,11 +698,12 @@ describe('ULS · 旋转后竖屏退化规则被真正覆盖（级联求值）', 
     expect(computed([ccwHud, icon], VP).get('transform')).toBe('scaleX(-1)');
   });
 
-  it('C7 可选方向入口只在 css 模式出现，且沿用 44px 触控目标', () => {
-    const btn: CssDesc = { tag: 'button', classes: ['iconbtn', 'orientation-btn'], attrs: {} };
-    expect(computed([shellOff, btn], VP).get('display')).toBe('none');
-    expect(computed([shellCss, btn], VP).get('display')).toBe('grid');
-    expect(computed([shellCss, btn], VP).get('min-width')).toContain('--d-tap');
+  it('桌面顶栏保留帮助、音效、动效和设置，移除旋转入口', () => {
+    const header = HTML.match(/<header\b[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
+    for (const id of ['btn-help', 'btn-sound', 'btn-motion', 'btn-settings']) {
+      expect(header).toContain(`id="${id}"`);
+    }
+    expect(header).not.toMatch(/btn-orientation|orientation-btn|旋转|横屏|⟳/);
   });
 
   it('C6 / 要点 7：结束页、抽屉、确认条随画布自转且保持可点，touch-action 仍只归 #board', () => {

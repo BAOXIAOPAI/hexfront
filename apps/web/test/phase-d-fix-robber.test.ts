@@ -6,7 +6,7 @@
  * - 强盗未处理仍不能结束回合、不能用发展卡；
  * - 有人未弃牌时资源变更由服务端拒绝（前端按钮同步禁用）；
  * - boardOverlay / applyHit / onBoardClick 三条路径都按同一优先级走；
- * - paintBuild / paintTrade 不再一见 pendingRobber 就隐藏。
+ * - 强盗待办期间仍可打开建造和两步报价抽屉。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -92,6 +92,7 @@ beforeEach(() => {
   ]) calls[k] = vi.fn();
   const cb = new Proxy(calls, { get: (t, k: string) => (t[k] ??= vi.fn()) }) as unknown as UiCallbacks;
   ui = new Ui(cb);
+  ui.setOffers({ offers: [], version: 0, serverTime: Date.now(), nextSendAt: {} }, 0);
 });
 afterEach(() => { restore(); vi.useRealTimers(); });
 
@@ -140,12 +141,17 @@ describe('D-04 · 弃牌完成后的行动矩阵', () => {
     expect(calls['onMoveRobber']).not.toHaveBeenCalled();
   });
 
-  it('可暂时交易 / 兑换：pendingRobber 不再隐藏 trade 面板，银行/借港入口未被禁用', () => {
+  it('强盗待办期间可交易、兑换，并可关闭报价返回强盗任务', () => {
     const v = playView();
     v.pendingRobber = true;
     ui.render(v, []);
     ui.openTrade();
-    expect(el('trade').classList.contains('hidden')).toBe(false);
+    expect(el('drawer').classList.contains('open')).toBe(true);
+    expect(el('extra-panel').querySelector('[data-offer-draft]')).not.toBeNull();
+    expect(hitTiles()).toBe(0);
+    fire(el('robberbar').querySelector('[data-action="return-robber"]')!, 'click', {});
+    expect(el('drawer').classList.contains('open')).toBe(false);
+    expect(hitTiles()).toBeGreaterThan(0);
     // panels 的行动区：bank / port 在弃完后恢复，只有发展卡仍禁
     const rail = el('rail-actions').innerHTML;
     expect(rail).toContain('data-panel="bank"');
@@ -231,7 +237,7 @@ describe('D-04 · 弃牌完成后的行动矩阵', () => {
     expect(hitTiles()).toBe(0);
   });
 
-  it('paintBuild / paintTrade 不再因 pendingRobber 被隐藏', () => {
+  it('有强盗待办时可以从建造切换至两步报价', () => {
     const v = playView();
     v.pendingRobber = true;
     ui.render(v, []);
@@ -239,7 +245,40 @@ describe('D-04 · 弃牌完成后的行动矩阵', () => {
     expect(el('build').classList.contains('hidden')).toBe(false);
     expect(el('build').innerHTML).toContain('bp-item');
     fire(el('btn-trade'), 'click', {});
-    expect(el('trade').classList.contains('hidden')).toBe(false);
+    expect(el('build').classList.contains('hidden')).toBe(true);
+    expect(el('trade').classList.contains('hidden')).toBe(true);
+    expect(el('extra-panel').innerHTML).toContain('type="range"');
+  });
+
+  it('桌面底栏交易与待处理报价共享两步滑条、草稿及发送回调', () => {
+    ui.setSynced(true);
+    ui.render(playView());
+    // mini-dom 只提供事件派发，补上底栏代理调用的原生 click()。
+    const button = el('btn-trade');
+    Object.assign(button, { click: () => fire(button, 'click', {}) });
+    fire(el('shelf-btn-trade'), 'click', {});
+    expect(el('drawer').classList.contains('open')).toBe(true);
+    expect(el('trade').classList.contains('hidden')).toBe(true);
+    expect(el('trade').innerHTML).toBe('');
+    const panel = el('extra-panel');
+    const foot = el('drawer-foot');
+    const get = panel.querySelector('input[type="range"][data-side="get"][data-val="ore"]')!;
+    expect(get.getAttribute('max')).toBe('99');
+    get.value = '2';
+    fire(get, 'input', {});
+    fire(foot.querySelector('[data-foot="offer-next"]')!, 'click', {});
+    const give = panel.querySelector('input[type="range"][data-side="give"][data-val="wood"]')!;
+    expect(give.getAttribute('max')).toBe('5');
+    give.value = '1';
+    fire(give, 'input', {});
+    fire(el('shelf-btn-trade'), 'click', {});
+    expect(el('drawer').classList.contains('open')).toBe(false);
+    fire(el('rail-actions').querySelector('[data-panel="offers"]')!, 'click', {});
+    expect(panel.innerHTML).toContain('完整条件');
+    expect(calls['onOffer']).not.toHaveBeenCalled();
+    fire(foot.querySelector('[data-foot="send"]')!, 'click', {});
+    expect(calls['onOffer']).toHaveBeenCalledTimes(1);
+    expect(calls['onOffer']).toHaveBeenCalledWith(1, { wood: 1 }, { ore: 2 });
   });
 });
 

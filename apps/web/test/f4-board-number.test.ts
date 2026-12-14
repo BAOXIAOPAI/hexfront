@@ -36,6 +36,20 @@ const svgEl = doc.getElementById('board')!;
 renderBoard(svgEl as unknown as Parameters<typeof renderBoard>[0], view, geo);
 const svg = svgEl.innerHTML;
 
+it('候选路口的 + 逐一对齐顶点中心，包含已选点', () => {
+  const vertices = geo.vertexKeys.slice(0, 4);
+  const target = new MiniDocument('<svg id="board"></svg>').getElementById('board')!;
+  renderBoard(target as unknown as SVGSVGElement, view, geo, { vertices, edges: [], picked: vertices[0]! });
+  const groups = [...target.innerHTML.matchAll(/data-vertex="([^"]+)"[^>]*>([\s\S]*?)<\/g>/g)];
+  expect(groups.map(m => m[1])).toEqual(vertices);
+  for (const [, key, content] of groups) {
+    const { x, y } = geo.vertices[key!]!;
+    const plus = attrs(content!.match(/<path\b[^>]*>/)?.[0] ?? '');
+    expect(plus.d).toBe('M-5,0 H5 M0,-5 V5');
+    expect(plus.transform).toBe(`translate(${x},${y})`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 工具：解析一个标签上的 key="value" 属性；取某地块的几何中心字符串。
 // 坐标字符串必须与 scene.ts 完全一致（scene.ts 用同一个 geo.tiles[key]，

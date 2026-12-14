@@ -136,6 +136,18 @@ export class MiniElement {
     for (const c of this.children) c.parent = this;
   }
 
+  append(...nodes: MiniElement[]): void {
+    for (const node of nodes) {
+      node.parent = this;
+      this.children.push(node);
+    }
+  }
+  remove(): void {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+
   insertAdjacentHTML(where: string, html: string): void {
     this._html += html;
     const nodes = parseFragment(html, this.doc);

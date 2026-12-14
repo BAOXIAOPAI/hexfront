@@ -80,10 +80,11 @@ describe('第 7.3 节：报价 ID 与消息契约', () => {
   it('WELCOME 带恢复快照与权威状态版本；STATE 带 seq', () => {
     const welcome: ServerMessage = {
       t: 'WELCOME', roomId: 'main', seat: 0, capacity: 4, players: [],
-      view: null, snapshot, stateSeq: 12,
+      view: null, snapshot, stateSeq: 12, reconnectToken: 'test-seat',
+      lobby: null, map: null, timer: null, settings: { setupGrant: true },
     };
     expect(decodeServerMessage(encode(welcome))).toMatchObject({
-      t: 'WELCOME', stateSeq: 12,
+      t: 'WELCOME', stateSeq: 12, reconnectToken: 'test-seat',
     });
     const state = decodeServerMessage(JSON.stringify({ t: 'STATE', seq: 13, events: [], view: {} }));
     expect(state).toMatchObject({ t: 'STATE', seq: 13 });

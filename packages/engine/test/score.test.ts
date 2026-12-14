@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  buildBoard, createGame, applyCommand, MAP_4P,
+  buildBoard, createGame, applyCommand, edgeKey, tileVertexKeys, MAP_4P,
   computeLongestRoad, recomputeLongestRoad, recomputeLargestArmy,
   scoreOf, allScores, findWinner,
   type Board, type GameState,
@@ -27,18 +27,18 @@ function findPath(board: Board, length: number): string[] {
     const v = geo.vertices[vk];
     if (!v) return false;
     for (const ek of v.edges) {
-      if (used.has(ek)) continue;
       const e = geo.edges[ek]!;
       const next = e.a === vk ? e.b : e.a;
-      used.add(ek); path.push(ek);
+      if (used.has(next)) continue;
+      used.add(next); path.push(ek);
       if (dfs(next, used, path)) return true;
-      used.delete(ek); path.pop();
+      used.delete(next); path.pop();
     }
     return false;
   };
 
   for (const vk of geo.vertexKeys) {
-    if (dfs(vk, new Set<string>(), [])) break;
+    if (dfs(vk, new Set([vk]), [])) break;
   }
   if (!found) throw new Error(`找不到长度 ${length} 的路径`);
   return found;
@@ -71,18 +71,39 @@ describe('最长路', () => {
     expect(computeLongestRoad(board, s, 0)).toBe(2);
   });
 
-  it('被对手建筑截断后变短', () => {
+  it('对手建筑可作起终点，抵达的边计入，不能穿过', () => {
     const { board, state } = emptyGame();
     const path = findPath(board, 6);
-    let s = layRoads(state, 0, path);
-
+    const s = layRoads(state, 0, path);
+    const vertices = path.map((key) => board.geo.edges[key]!);
+    const start = [vertices[0]!.a, vertices[0]!.b].find((v) => !board.geo.vertices[v]!.edges.includes(path[1]!))!;
+    const end = [vertices[5]!.a, vertices[5]!.b].find((v) => !board.geo.vertices[v]!.edges.includes(path[4]!))!;
+    s.buildings[start] = { owner: 1, city: false };
     expect(computeLongestRoad(board, s, 0)).toBe(6);
+    s.buildings[end] = { owner: 2, city: true };
+    expect(computeLongestRoad(board, s, 0)).toBe(6);
+  });
 
-    // 在路径中间某个顶点放对手村庄
-    const mid = board.geo.edges[path[2]!]!;
-    s.buildings[mid.a] = { owner: 1, city: false };
+  it('开放路径中点被对手占据，六条路分成两段各三条', () => {
+    const { board, state } = emptyGame();
+    const path = findPath(board, 6);
+    const s = layRoads(state, 0, path);
+    expect(computeLongestRoad(board, s, 0)).toBe(6);
+    const { a, b } = board.geo.edges[path[2]!]!;
+    const middle = board.geo.vertices[a]!.edges.includes(path[3]!) ? a : b;
+    s.buildings[middle] = { owner: 1, city: false };
+    expect(computeLongestRoad(board, s, 0)).toBe(3);
+  });
 
-    expect(computeLongestRoad(board, s, 0)).toBeLessThan(6);
+  it('闭环的一处阻断可作首尾，两处阻断则只能取较长的一段', () => {
+    const { board, state } = emptyGame();
+    const ring = tileVertexKeys(board.geo, board.geo.tileKeys[0]!);
+    const edges = ring.map((v, i) => edgeKey(v, ring[(i + 1) % ring.length]!));
+    const s = layRoads(state, 0, edges);
+    s.buildings[ring[0]!] = { owner: 1, city: false };
+    expect(computeLongestRoad(board, s, 0)).toBe(6);
+    s.buildings[ring[2]!] = { owner: 2, city: true };
+    expect(computeLongestRoad(board, s, 0)).toBe(4);
   });
 
   it('自己的建筑可以穿过', () => {
@@ -205,24 +226,21 @@ describe('胜负判定', () => {
     expect(findWinner(state)).toBeNull();
   });
 
-  it('达成 10 分时引擎把阶段切到 ended 并发出 GAME_WON', () => {
+  it('买到隐藏胜利点达到 10 分，立即结束并公开真实总分', () => {
     const { board, state } = emptyGame();
-    const s = structuredClone(state);
-    const vks = board.geo.vertexKeys;
-
-    for (let i = 0; i < 4; i++) s.buildings[vks[i * 7]!] = { owner: 0, city: true };
-    s.longestRoad = { player: 0, length: 5 };
-    s.players[0]!.resources = { wood: 9, brick: 9, sheep: 9, wheat: 9, ore: 9 };
-
-    // 做任意一个合法动作触发收尾检查
-    const spot = Object.keys(s.roads)[0];
-    if (spot) {
-      const r = applyCommand(board, s, { type: 'END_TURN', seat: 0 });
-      if (r.ok) {
-        expect(r.state.phase).toBe('ended');
-        expect(r.state.winner).toBe(0);
-        expect(r.events.some((e) => e.type === 'GAME_WON')).toBe(true);
-      }
-    }
+    for (const vertex of board.geo.vertexKeys.slice(0, 4)) state.buildings[vertex] = { owner: 0, city: true };
+    state.players[0]!.devCards.push({ card: 'victory', playable: true });
+    state.players[0]!.resources = { wood: 0, brick: 0, sheep: 1, wheat: 1, ore: 1 };
+    state.devDeck = ['victory'];
+    expect(allScores(state)[0]).toBe(8);
+    expect(allScores(state, 1)[0]).toBe(8);
+    expect(allScores(state, 0)[0]).toBe(9);
+    expect(findWinner(state)).toBeNull();
+    const r = applyCommand(board, state, { type: 'BUY_DEV_CARD', seat: 0 });
+    if (!r.ok) throw new Error(r.reason);
+    expect(r.state.phase).toBe('ended');
+    expect(r.state.winner).toBe(0);
+    expect(allScores(r.state, 1)[0]).toBe(10);
+    expect(r.events).toContainEqual({ type: 'GAME_WON', player: 0, score: 10 });
   });
 });

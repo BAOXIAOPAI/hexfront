@@ -55,11 +55,59 @@ class C {
   create(roomId: string, name: string, players = 4): void {
     this.send({ t: 'CREATE', roomId, name, v: PROTOCOL_VERSION, players });
   }
-  join(roomId: string, name: string): void {
-    this.send({ t: 'JOIN', roomId, name, v: PROTOCOL_VERSION });
+  join(roomId: string, name: string, reconnectToken?: string): void {
+    this.send({ t: 'JOIN', roomId, name, v: PROTOCOL_VERSION, reconnectToken });
   }
   close(): void { this.ws.terminate(); }
 }
+
+describe('AI 与重赛 WebSocket 集成', () => {
+  it('移除中间 AI 后连接跟随真人，双人补满开局，终局重连后双方回大厅', async () => {
+    const host = await C.connect();
+    const guest = await C.connect();
+    guest.send({ t: 'ADD_BOT' });
+    expect((await guest.wait('REJECT')).reason).toBe('NOT_SEATED');
+    host.create('ai-mixed', '甲');
+    const initial = await host.wait('WELCOME');
+    await host.wait('LOBBY');
+    host.send({ t: 'ADD_BOT' });
+    expect((await host.wait('LOBBY')).players[1]?.isBot).toBe(true);
+    guest.join('ai-mixed', '乙');
+    expect((await guest.wait('WELCOME')).seat).toBe(2);
+    await guest.wait('LOBBY');
+    guest.send({ t: 'REMOVE_BOT', seat: 1 });
+    expect((await guest.wait('REJECT')).reason).toBe('NOT_HOST');
+    host.send({ t: 'REMOVE_BOT', seat: 1 });
+    expect((await guest.wait('LOBBY')).seat).toBe(1);
+    host.send({ t: 'ADD_BOT', count: 9 });
+    const filled = await guest.wait('LOBBY');
+    expect(filled.players.map((p) => p.name)).toEqual(['甲', '乙', 'AI-1', 'AI-2']);
+    guest.send({ t: 'READY', ready: true });
+    expect((await guest.wait('LOBBY_CONFIG')).lobby.ready).toEqual([false, true, true, true]);
+    host.send({ t: 'READY', ready: true });
+    expect((await guest.wait('LOBBY_CONFIG')).lobby.canStart).toBe(true);
+    host.send({ t: 'START', configVersion: filled.lobby.configVersion });
+    const start = await guest.wait('STATE');
+    expect(start.view.me).toMatchObject({ index: 1, name: '乙' });
+    const room = app.registry.get('ai-mixed')!;
+    room.game!.phase = 'ended';
+    room.game!.winner = 1;
+    guest.send({ t: 'REMATCH' });
+    expect((await guest.wait('REJECT')).reason).toBe('NOT_HOST');
+    host.close();
+    expect((await guest.wait('STATE')).view.phase).toBe('ended');
+    const back = await C.connect();
+    back.join('ai-mixed', '甲', initial.reconnectToken);
+    expect(await back.wait('WELCOME')).toMatchObject({ lobby: null, hostSeat: 0, view: { phase: 'ended' } });
+    back.send({ t: 'REMATCH' });
+    for (const c of [guest, back]) {
+      const lobby = await c.wait('LOBBY');
+      expect(lobby).toMatchObject({ view: null, lobby: { ready: [false, false, true, true] } });
+      expect(lobby.map.seed).not.toBe(filled.map.seed);
+      c.close();
+    }
+  });
+});
 
 describe('F1 · 创建与加入严格分开', () => {
   it('JOIN 不存在的房间返回 ROOM_NOT_FOUND，且不会在 /health 里留下房间', async () => {
@@ -88,6 +136,11 @@ describe('F1 · 创建与加入严格分开', () => {
     expect(wb.seat).toBe(1);
     const lobbyB = await b.wait('LOBBY');
     expect(lobbyB.lobby.hostSeat).toBe(0);   // 加入者不抢房主
+    expect(wa.reconnectToken).toEqual(expect.any(String));
+    expect(wb.reconnectToken).toEqual(expect.any(String));
+    expect(wb.reconnectToken).not.toBe(wa.reconnectToken);
+    expect(JSON.stringify(wb)).not.toContain(wa.reconnectToken);
+    expect(JSON.stringify([lobbyA, lobbyB, wa.players, wb.players])).not.toContain('reconnectToken');
     a.close(); b.close();
   });
 
@@ -137,12 +190,21 @@ describe('F1 · 创建与加入严格分开', () => {
   it('房主断线重连回到原座位且仍是房主（既有移交规则不回归）', async () => {
     const a = await C.connect();
     a.create('f1-reconnect', '房主', 4);
-    await a.wait('WELCOME');
+    const first = await a.wait('WELCOME');
+    const guest = await C.connect();
+    guest.join('f1-reconnect', '客人');
+    await guest.wait('WELCOME');
+    await guest.wait('LOBBY');
     a.close();
-    // 等服务端处理完 close/leave，再同名重连（避免半开连接撞 SEAT_TAKEN）
-    await new Promise((r) => setTimeout(r, 120));
+    // 以广播的离线状态为准，避免依赖固定等待时间。
+    expect((await guest.wait('LOBBY')).players[0]?.connected).toBe(false);
     const back = await C.connect();
     back.join('f1-reconnect', '房主');
+    expect((await back.wait('JOIN_FAILED')).reason).toBe('NAME_TAKEN');
+    back.join('f1-reconnect', '房主', 'wrong-seat-token');
+    expect((await back.wait('JOIN_FAILED')).reason).toBe('NAME_TAKEN');
+    back.join('f1-reconnect', '房主', first.reconnectToken);
+    guest.close();
     const w = await back.wait('WELCOME');
     expect(w.seat).toBe(0);
     const lobby = await back.wait('LOBBY');

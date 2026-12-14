@@ -48,14 +48,19 @@ export function spend(player: PlayerState, cost: Partial<ResourceCount>): Partia
 }
 
 /** 新道路必须与自己的建筑或已有道路相连 */
-export function roadConnected(board: Board, state: GameState, edgeKey: string, player: number): boolean {
+export function roadConnected(
+  board: Pick<Board, 'geo'>, state: Pick<GameState, 'buildings' | 'roads'>, edgeKey: string, player: number,
+): boolean {
   const { geo } = board;
   const edge = geo.edges[edgeKey];
   if (!edge) return false;
 
   for (const vk of [edge.a, edge.b]) {
     const building = state.buildings[vk];
-    if (building && building.owner === player) return true;
+    if (building) {
+      if (building.owner === player) return true;
+      continue;  // 对手建筑只阻断这一端，另一端仍可能连通
+    }
 
     const vertex = geo.vertices[vk];
     if (!vertex) continue;
@@ -114,7 +119,7 @@ export function buildSettlement(board: Board, state: GameState, cmd: SettlementC
   }
 
   const counts = countBuildings(state, cmd.seat);
-  if (counts.villages + counts.cities >= LIMITS.settlement) {
+  if (counts.villages >= LIMITS.settlement) {
     return { ok: false, reason: 'BUILD_LIMIT' };
   }
 

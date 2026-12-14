@@ -19,7 +19,7 @@
  */
 
 import type { Board, GameState, PlayerState } from '../state.js';
-import type { ApplyResult, Command } from '../command.js';
+import { isResourceBag, type ApplyResult, type Command } from '../command.js';
 import type { GameEvent } from '../events.js';
 import { RESOURCES, type Resource, type ResourceCount } from '../types.js';
 
@@ -39,18 +39,6 @@ function total(count: Partial<ResourceCount> | undefined): number {
   let sum = 0;
   for (const r of RESOURCES) sum += count[r] ?? 0;
   return sum;
-}
-
-/** 客户端传来的资源袋不可信：只留五种资源、非负整数；负/小数/非法键一律拒绝 */
-function cleanBag(raw: Partial<ResourceCount>): Partial<ResourceCount> | null {
-  const out: Partial<ResourceCount> = {};
-  for (const r of RESOURCES) {
-    const n = raw[r];
-    if (n === undefined || n === 0) continue;
-    if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isInteger(n) || n < 0) return null;
-    out[r] = n;
-  }
-  return out;
 }
 
 /**
@@ -107,6 +95,7 @@ export function tradePlayer(board: Board, state: GameState, cmd: TradeCmd): Appl
   const b = state.players[cmd.withPlayer];
   if (!a || !b) return { ok: false, reason: 'INVALID_TARGET' };
 
+  if (!isResourceBag(cmd.give) || !isResourceBag(cmd.get)) return { ok: false, reason: 'INVALID_TARGET' };
   if (total(cmd.give) === 0 && total(cmd.get) === 0) {
     return { ok: false, reason: 'EMPTY_TRADE' };
   }
@@ -188,8 +177,8 @@ export function tradePort(board: Board, state: GameState, cmd: PortCmd): ApplyRe
   const player = state.players[cmd.seat];
   if (!player) return { ok: false, reason: 'INVALID_TARGET' };
 
-  const give = cleanBag(cmd.give ?? {});
-  if (!give) return { ok: false, reason: 'BAD_PORT' };
+  if (!isResourceBag(cmd.give)) return { ok: false, reason: 'BAD_PORT' };
+  const give = cmd.give;
 
   const port = ownedPort(board, state, cmd.seat, cmd.port);
   if (!port) return { ok: false, reason: 'NO_PORT' };

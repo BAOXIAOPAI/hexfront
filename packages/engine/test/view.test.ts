@@ -79,7 +79,28 @@ describe('视角隔离', () => {
     expect(view.players[2]!.handSize).toBe(6);
   });
 
-  it('分数对所有人可见', () => {
+  it('未终局只公开建筑和成就分，本人看到隐分，终局全部揭示', () => {
+    const { board, state } = setupGame();
+    const village = Object.values(state.buildings).find((b) => b.owner === 1)!;
+    village.city = true;
+    state.longestRoad = { player: 1, length: 5 };
+    state.largestArmy = { player: 1, count: 3 };
+    state.players[1]!.devCards.push({ card: 'victory', playable: false }, { card: 'victory', playable: true });
+    for (const view of allViews(board, state)) {
+      const visible = view.viewer === 1 ? 9 : 7;
+      expect(view.players[1]!.score).toBe(visible);
+      expect(view.scores[1]).toBe(visible);
+      expect(view.me.score).toBe(view.scores[view.viewer]);
+    }
+    state.phase = 'ended';
+    for (const view of allViews(board, state)) {
+      expect(view.players[1]!.score).toBe(9);
+      expect(view.scores[1]).toBe(9);
+      expect(view.players[1]).not.toHaveProperty('devCards');
+    }
+  });
+
+  it('公开分数对所有人可见', () => {
     const { board, state } = setupGame();
     const view = viewFor(board, state, 0);
     expect(view.scores).toHaveLength(4);

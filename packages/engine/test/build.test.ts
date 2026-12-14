@@ -111,6 +111,20 @@ describe('建造道路', () => {
     if (!r.ok) expect(r.reason).toBe('NOT_CONNECTED');
   });
 
+  it.each([false, true])('对手建筑阻断延伸，但仍可从另一端连接（城市 %s）', (city) => {
+    const { board, state } = setupGame();
+    const s = withResources(state, 0);
+    const edge = board.geo.edgeKeys[0]!;
+    const { a, b } = board.geo.edges[edge]!;
+    const existing = board.geo.vertices[a]!.edges.find((key) => key !== edge)!;
+    s.roads = { [existing]: 0 };
+    s.buildings = { [a]: { owner: 1, city } };
+    const build = () => applyCommand(board, s, { type: 'BUILD_ROAD', seat: 0, edge });
+    expect(build()).toMatchObject({ ok: false, reason: 'NOT_CONNECTED' });
+    s.buildings[b] = { owner: 0, city: false };
+    expect(build().ok).toBe(true);
+  });
+
   it('已有道路的边不能重复建', () => {
     const { board, state } = setupGame();
     const rich = withResources(state, 0);
@@ -184,6 +198,38 @@ describe('建造村庄', () => {
     const r = applyCommand(board, rich, { type: 'BUILD_SETTLEMENT', seat: 0, vertex: neighbor });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.reason).toBe('TOO_CLOSE');
+  });
+
+  it('五村时不能再建，升级一座城市后可以补回第五村', () => {
+    const { board, state } = setupGame();
+    const s = withResources(state, 0);
+    const open = () => board.geo.vertexKeys.find((key) => !s.buildings[key]
+      && board.geo.vertices[key]!.neighbors.every((v) => !s.buildings[v]))!;
+    for (let i = 0; i < 3; i++) s.buildings[open()] = { owner: 0, city: false };
+    const vertex = open();
+    s.roads[board.geo.vertices[vertex]!.edges[0]!] = 0;
+    const build = { type: 'BUILD_SETTLEMENT', seat: 0, vertex } as const;
+    expect(countBuildings(s, 0)).toMatchObject({ villages: 5, cities: 0 });
+    expect(applyCommand(board, s, build)).toMatchObject({ ok: false, reason: 'BUILD_LIMIT' });
+    const mine = Object.keys(s.buildings).find((v) => s.buildings[v]!.owner === 0)!;
+    const upgraded = applyCommand(board, s, { type: 'BUILD_CITY', seat: 0, vertex: mine });
+    if (!upgraded.ok) throw new Error(upgraded.reason);
+    expect(countBuildings(upgraded.state, 0)).toMatchObject({ villages: 4, cities: 1 });
+    const rebuilt = applyCommand(board, upgraded.state, build);
+    if (!rebuilt.ok) throw new Error(rebuilt.reason);
+    expect(countBuildings(rebuilt.state, 0)).toMatchObject({ villages: 5, cities: 1 });
+  });
+
+  it('四城时即使村庄不足五个也不能再升级', () => {
+    const { board, state } = setupGame();
+    const s = withResources(state, 0);
+    const keys = board.geo.vertexKeys;
+    s.buildings = {};
+    for (const key of keys.slice(0, 4)) s.buildings[key] = { owner: 0, city: true };
+    const vertex = keys[4]!;
+    s.buildings[vertex] = { owner: 0, city: false };
+    expect(applyCommand(board, s, { type: 'BUILD_CITY', seat: 0, vertex }))
+      .toMatchObject({ ok: false, reason: 'BUILD_LIMIT' });
   });
 
   it('合法位置建造成功，扣四种资源', () => {

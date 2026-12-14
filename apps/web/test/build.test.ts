@@ -60,6 +60,17 @@ describe('候选位', () => {
     }
   });
 
+  it('道路提示不会跨过对手建筑，但可连接己方建筑', () => {
+    const { board, view } = scene();
+    const vertex = board.geo.vertexKeys[0]!;
+    const [first, second] = board.geo.vertices[vertex]!.edges;
+    view.roads[first!] = 0;
+    view.buildings[vertex] = { owner: 1, city: true };
+    expect(candidatesFor(view, board.geo, 'road').edges).not.toContain(second);
+    view.buildings[vertex]!.owner = 0;
+    expect(candidatesFor(view, board.geo, 'road').edges).toContain(second);
+  });
+
   it('道路候选不会包含已占用的边', () => {
     const { board, state } = scene();
     const vk = board.geo.vertexKeys[0]!;

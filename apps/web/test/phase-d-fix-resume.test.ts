@@ -54,7 +54,7 @@ class FakeSocket {
 }
 
 const WELCOME: Extract<ServerMessage, { t: 'WELCOME' }> = {
-  t: 'WELCOME', roomId: 'main', seat: 0, capacity: 4,
+  t: 'WELCOME', roomId: 'main', seat: 0, capacity: 4, reconnectToken: 'test-resume',
   players: [{ seat: 0, name: 'tester', connected: true, ready: false }],
   view: null,
   snapshot: { offers: [], version: 3, serverTime: 1000, nextSendAt: {} },

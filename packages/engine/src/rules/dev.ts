@@ -11,7 +11,7 @@
 
 import type { Board, GameState, PlayerState } from '../state.js';
 import { countBuildings } from '../state.js';
-import type { ApplyResult, Command } from '../command.js';
+import { isPlentySelection, isResource, isRoadSelection, type ApplyResult, type Command } from '../command.js';
 import type { GameEvent } from '../events.js';
 import { RESOURCES, type DevCard, type Resource, type ResourceCount } from '../types.js';
 import { canAfford, spend, roadConnected, LIMITS } from './build.js';
@@ -128,6 +128,7 @@ export function playMonopoly(board: Board, state: GameState, cmd: MonopolyCmd): 
 
   const early = assertCanPlay(state, cmd.seat, 'monopoly');
   if (early) return early;
+  if (!isResource(cmd.resource)) return { ok: false, reason: 'INVALID_TARGET' };
 
   const next = structuredClone(state);
   const player = next.players[cmd.seat]!;
@@ -157,6 +158,7 @@ export function playPlenty(board: Board, state: GameState, cmd: PlentyCmd): Appl
 
   const early = assertCanPlay(state, cmd.seat, 'plenty');
   if (early) return early;
+  if (!isPlentySelection(cmd.resources)) return { ok: false, reason: 'INVALID_TARGET', detail: '丰饶须选两张资源' };
 
   const next = structuredClone(state);
   const player = next.players[cmd.seat]!;
@@ -183,26 +185,25 @@ export function playRoadBuilding(board: Board, state: GameState, cmd: RoadBuildi
   const early = assertCanPlay(state, cmd.seat, 'roadbuilding');
   if (early) return early;
 
-  const wanted = cmd.edges.filter((e): e is string => typeof e === 'string');
-  if (wanted.length === 0) return { ok: false, reason: 'INVALID_TARGET' };
+  const wanted = cmd.edges;
+  if (!isRoadSelection(wanted)) return { ok: false, reason: 'INVALID_TARGET', detail: '筑路须选一至两条边' };
+  if (wanted.some((ek) => !Object.hasOwn(board.geo.edges, ek))) return { ok: false, reason: 'UNKNOWN_EDGE' };
 
   const next = structuredClone(state);
-  const player0 = next.players[cmd.seat]!;
-  player0.devCards.splice(findPlayable(player0, 'roadbuilding'), 1);
-  player0.devPlayedThisTurn = true;
-
-  const events: GameEvent[] = [{ type: 'DEV_CARD_PLAYED', player: cmd.seat, card: 'roadbuilding' }];
-
+  const events: GameEvent[] = [];
+  // 依次试放，第二条可接在第一条上。只有实际建成道路才扣卡。
   for (const ek of wanted) {
-    if (!board.geo.edges[ek]) continue;
-    if (next.roads[ek] !== undefined) continue;
-    if (countBuildings(next, cmd.seat).roads >= LIMITS.road) continue;
-    if (!roadConnected(board, next, ek, cmd.seat)) continue;
-
+    if (countBuildings(next, cmd.seat).roads >= LIMITS.road) break;
+    if (next.roads[ek] !== undefined || !roadConnected(board, next, ek, cmd.seat)) continue;
     next.roads[ek] = cmd.seat;
     events.push({ type: 'ROAD_BUILT', player: cmd.seat, edge: ek });
   }
+  if (!events.length) return { ok: false, reason: 'INVALID_TARGET', detail: '所选道路均无法修建，筑路卡已保留' };
 
+  const player = next.players[cmd.seat]!;
+  player.devCards.splice(findPlayable(player, 'roadbuilding'), 1);
+  player.devPlayedThisTurn = true;
+  events.unshift({ type: 'DEV_CARD_PLAYED', player: cmd.seat, card: 'roadbuilding' });
   return { ok: true, state: next, events };
 }
 

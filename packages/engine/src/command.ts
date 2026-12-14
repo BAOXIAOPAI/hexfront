@@ -1,6 +1,41 @@
 import type { GameState } from './state.js';
 import type { GameEvent } from './events.js';
-import type { Resource, ResourceCount } from './types.js';
+import { RESOURCES, type Resource, type ResourceCount } from './types.js';
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function isResource(value: unknown): value is Resource {
+  return typeof value === 'string' && RESOURCES.some((r) => r === value);
+}
+
+/** v4 的袋子可以只写部分资源，也允许零对价。已写入的每一项都必须合法。 */
+export function isResourceBag(value: unknown): value is Partial<ResourceCount> {
+  return isPlainRecord(value) && Object.entries(value).every(([key, n]) =>
+    isResource(key) && typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
+}
+
+export function isDice(value: unknown): value is [number, number] {
+  const die = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 6;
+  return Array.isArray(value) && value.length === 2 && die(value[0]) && die(value[1]);
+}
+
+export function isPlentySelection(value: unknown): value is [Resource, Resource] {
+  return Array.isArray(value) && value.length === 2 && isResource(value[0]) && isResource(value[1]);
+}
+
+/** 协议只校验两个端点的格式，当前地图上的边由引擎核对。 */
+export function isEdgeKey(value: unknown): value is string {
+  return typeof value === 'string' && /^-?\d+,-?\d+\|-?\d+,-?\d+$/.test(value);
+}
+
+export function isRoadSelection(value: unknown): value is [string] | [string, string] {
+  return Array.isArray(value) && (value.length === 1 || value.length === 2)
+    && isEdgeKey(value[0]) && (value.length === 1 || isEdgeKey(value[1]));
+}
 
 /** 玩家意图。可能非法，需经引擎裁决。 */
 export type Command =

@@ -530,10 +530,6 @@ body { margin: 0; overscroll-behavior: none; }
 /* C1：箭头方向由唯一常量派生的 data-landscape-dir 控制（镜像即可，不新增第二方向入口） */
 .landscape-hud[data-landscape-dir="ccw"] .lh-icon { transform: scaleX(-1); }
 
-/* C7：可选 44×44 常驻方向入口，只在自转生效时出现；不点也完全可玩，不消费游戏点击 */
-.orientation-btn { display: none; }
-.shell[data-landscape-mode="css"] .orientation-btn { display: grid; }
-
 /* C6：结束页 / 抽屉 / 确认条都在旋转画布内，确认不被隐藏、点击照常可达 */
 .shell[data-landscape-mode="css"] .end-screen,
 .shell[data-landscape-mode="css"] .drawer,

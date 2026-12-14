@@ -8,7 +8,7 @@
  *   npx tsx scripts/bot.ts <ws url> [名字] [--host] [--fast] [--players N]
  *
  * 例：
- *   # 4 个 bot 自动对打（文档 23 v3 协议，全员 READY 后 --host 负责开始）
+ *   # 4 个 bot 自动对打（v4 协议，全员 READY 后由房主开始）
  *   npx tsx scripts/bot.ts "ws://127.0.0.1:8787/ws?sharecode=DEV&room=botfight" 甲 --host --players 4
  *   npx tsx scripts/bot.ts "ws://127.0.0.1:8787/ws?sharecode=DEV&room=botfight" 乙 --players 4
  *   npx tsx scripts/bot.ts "ws://127.0.0.1:8787/ws?sharecode=DEV&room=botfight" 丙 --players 4
@@ -17,14 +17,15 @@
  * 行为：自动摆位 → 轮到就掷骰 → 掷 7 弃牌/移强盗 → 资源够就建（城>村>路）→ 结束回合。
  * 默认每步随机延迟 0.7-1.6s 模拟思考；--fast 缩短到 0.15-0.4s（自动化冒烟用）。
  *
- * 文档 23 v3 适配：
- * - JOIN 带 players（4–8），创建者设定房间人数；地图按人数推荐标准盘/扩展盘。
+ * v4 入座：
+ * - --host 先用 CREATE 设定人数（--players N 或 --players=N），重名才回退 JOIN。
  * - 几何按 WELCOME.map.rows 动态重建（随机地图与 30 格扩展盘不再是固定 19 格）。
  * - 全员 READY 后由 --host 带 configVersion 发 START（取消满员自动开局）。
  */
 
 import WebSocket from 'ws';
-import { PROTOCOL_VERSION } from '@hexfront/protocol';
+import { pathToFileURL } from 'node:url';
+import { MAX_PLAYERS, MIN_PLAYERS, PROTOCOL_VERSION, type ClientMessage } from '@hexfront/protocol';
 import {
   RESOURCES,
   MAP_4P,
@@ -280,15 +281,36 @@ function roomIdFromUrl(url: string): string {
   }
 }
 
+export function parseBotArgs([url, ...args]: string[]) {
+  let name: string | undefined;
+  let count: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--players') {
+      if (args[i + 1] && !args[i + 1]!.startsWith('--')) count = args[++i];
+    } else if (arg.startsWith('--players=')) count = arg.slice('--players='.length);
+    else if (!arg.startsWith('--')) name ??= arg;
+  }
+  const players = Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, Math.floor(Number(count) || MIN_PLAYERS)));
+  return { url, name: name ?? '机器人', players, host: args.includes('--host'),
+    fast: args.includes('--fast'), turbo: args.includes('--turbo') };
+}
+
+export async function enterRoom(client: Pick<Client, 'send' | 'next'>, roomId: string, name: string, host: boolean, players: number) {
+  const identity = { roomId, name, v: PROTOCOL_VERSION };
+  const request = (msg: ClientMessage) => {
+    client.send(msg);
+    return client.next((m) => m.t === 'WELCOME' || m.t === 'JOIN_FAILED');
+  };
+  if (host) {
+    const result = await request({ t: 'CREATE', ...identity, players });
+    if (result.t !== 'JOIN_FAILED' || result.reason !== 'ROOM_EXISTS') return result;
+  }
+  return request({ t: 'JOIN', ...identity });
+}
+
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const url = args[0];
-  const name = args.find((a, i) => i > 0 && !a.startsWith('--')) ?? '机器人';
-  const host = args.includes('--host');
-  const fast = args.includes('--fast');
-  const turbo = args.includes('--turbo');
-  const playersArg = args.find((a) => a.startsWith('--players='));
-  const players = playersArg ? Math.max(4, Math.min(8, Number(playersArg.split('=')[1]) || 4)) : 4;
+  const { url, name, host, players, fast, turbo } = parseBotArgs(process.argv.slice(2));
   // --turbo：验收脚本用，去掉思考延迟以在有限时间内真正打到 10 分终局
   const thinkDelay = () => (turbo ? 0 : fast ? rand(150, 400) : rand(700, 1600));
 
@@ -299,13 +321,7 @@ async function main(): Promise<void> {
 
   const client = new Client(url);
   await client.open();
-  // 文档 23 L-0 E：创建者（--host）在 JOIN 时设定人数上限 4–8
-  client.send({
-    t: 'JOIN', roomId: roomIdFromUrl(url), name, v: PROTOCOL_VERSION,
-    ...(host ? { players } : {}),
-  });
-
-  const welcome = await client.next((m) => m.t === 'WELCOME' || m.t === 'JOIN_FAILED');
+  const welcome = await enterRoom(client, roomIdFromUrl(url), name, host, players);
   if (welcome.t === 'JOIN_FAILED') {
     console.error(`[bot] 进房失败: ${welcome.reason}`);
     process.exit(1);
@@ -320,7 +336,8 @@ async function main(): Promise<void> {
   // 文档 23 L-1：全员准备后由房主手动开始，取消满员自动开局
   client.send({ t: 'READY', ready: true });
 
-  if (host) {
+  // CREATE 撞名后加入的是别人的房间，不能代替房主发 START。
+  if (host && (welcome.hostSeat ?? (welcome.lobby as { hostSeat: number } | null)?.hostSeat) === seat) {
     // 等所有人都入座且准备完成（LOBBY_CONFIG 带 canStart / configVersion）
     for (;;) {
       const cfg = await client.next(
@@ -518,7 +535,9 @@ async function main(): Promise<void> {
   };
 }
 
-main().catch((err: unknown) => {
-  console.error('[bot] 异常退出:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err: unknown) => {
+    console.error('[bot] 异常退出:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

@@ -16,8 +16,11 @@
  * 这样 WELCOME 一定先于第一条 STATE 到达客户端。
  */
 
+import { randomUUID } from 'node:crypto';
+import { botCommand } from './bot-ai.js';
 import {
   applyCommand,
+  isResourceBag,
   buildBoard,
   createGame,
   generateMap,
@@ -34,10 +37,11 @@ import {
   type MapSpec,
   type PlayerColor,
   type PlayerView,
-  type RejectReason,
   type ResourceCount,
 } from '@hexfront/engine';
 import {
+  CHAT_COOLDOWN_MS,
+  CHAT_HISTORY_LIMIT,
   DEFAULT_SETTINGS,
   HOST_GRACE_MS,
   MAX_PLAYERS,
@@ -46,6 +50,10 @@ import {
   OFFER_TTL_MS,
   SETUP_STEP_MS,
   encode,
+  isCommand,
+  normalizeChatText,
+  type ChatMessage,
+  type RejectCode,
   type BoardKind,
   type LobbyConfig,
   type LobbyPlayer,
@@ -62,9 +70,13 @@ import {
 
 export interface SocketLike {
   send(data: string): void;
+  reseat?(seat: number): void;
+  close?(): void;
 }
 
 export interface RoomOptions {
+  /** 一次 AI 意图的延迟，测试可配合假时钟推进。 */
+  botDelayMs?: number;
   /** 旧测试夹具：直接注入棋盘。产品路径由生成器按 seed 构造 */
   board?: Board;
   /** 座位上限（初始目标人数）；产品为 4–8，测试夹具可低至 2 */
@@ -87,8 +99,8 @@ export interface RoomOptions {
 }
 
 export type JoinResult =
-  | { ok: true; seat: number; view: PlayerView | null; reclaimed: boolean }
-  | { ok: false; reason: 'ROOM_FULL' | 'IN_PROGRESS' | 'SEAT_TAKEN' };
+  | { ok: true; seat: number; view: PlayerView | null; reclaimed: boolean; reconnectToken: string }
+  | { ok: false; reason: 'ROOM_FULL' | 'IN_PROGRESS' | 'SEAT_TAKEN' | 'NAME_TAKEN' };
 
 export type StartResult =
   | { ok: true }
@@ -106,25 +118,30 @@ export type ConfigResult =
       ok: false;
       reason:
         | 'NOT_HOST' | 'GAME_ALREADY_STARTED' | 'BAD_PLAYER_COUNT' | 'BAD_BOARD'
-        | 'BAD_ORDER' | 'CONFIG_VERSION_MISMATCH' | 'NOT_SEATED' | 'BOARD_NOT_READY';
+        | 'BAD_ORDER' | 'CONFIG_VERSION_MISMATCH' | 'NOT_SEATED' | 'BOARD_NOT_READY'
+        | 'ROOM_FULL' | 'NOT_BOT' | 'GAME_NOT_ENDED';
     };
 
 export type CommandOutcome =
   | { ok: true; seq: number; events: GameEvent[] }
-  | { ok: false; reason: RejectReason | OfferRejectReason | LobbyRejectReason; detail?: string };
+  | { ok: false; reason: RejectCode; detail?: string };
 
 export type OfferOutcome =
   | { ok: true; offerId: string; seq?: number; events?: GameEvent[] }
-  | { ok: false; reason: RejectReason | OfferRejectReason | LobbyRejectReason; detail?: string };
+  | { ok: false; reason: RejectCode; detail?: string };
 
-interface Member {
+export type ChatOutcome =
+  | { ok: true; message: ChatMessage }
+  | { ok: false; reason: RejectCode; detail?: string };
+
+type Member = ({ isBot: true } | { isBot: false; readonly reconnectToken: string }) & {
   seat: number;
   name: string;
   connected: boolean;
   ready: boolean;
   /** 入房时刻（可控时钟），用于房主移交时选「最早入房且在线者」 */
   joinedAt: number;
-}
+};
 
 /** 房间内的活跃报价；order 只用于稳定排序，不进入对外视图 */
 interface LiveOffer extends OfferView {
@@ -137,16 +154,6 @@ function normalizeName(raw: string, seat: number): string {
   const trimmed = raw.trim().replace(/\s+/g, ' ');
   if (trimmed.length === 0) return `玩家 ${seat + 1}`;
   return trimmed.slice(0, MAX_NAME);
-}
-
-/** 客户端传来的资源清单不可信：只留五种资源、正整数 */
-function sanitizeCount(raw: Partial<ResourceCount>): Partial<ResourceCount> {
-  const out: Partial<ResourceCount> = {};
-  for (const r of RESOURCES) {
-    const n = raw[r];
-    if (typeof n === 'number' && Number.isFinite(n) && n > 0) out[r] = Math.floor(n);
-  }
-  return out;
 }
 
 function countOf(res: Partial<ResourceCount>): number {
@@ -201,7 +208,17 @@ export class Room {
   private readonly expiredIds = new Map<string, number>();
   /** 座位 → 下次允许发送报价的服务端时间；重连不清除 */
   private readonly cooldown = new Map<number, number>();
+  /** 阶段三：最近 CHAT_HISTORY_LIMIT 条聊天；REMATCH 清空，与新一局清晰隔离 */
+  private chatLog: ChatMessage[] = [];
+  private chatCounter = 0;
+  /** 按成员限频，重连和移除 AI 导致的座位前移不改变冷却。 */
+  private readonly chatCooldown = new Map<Member, number>();
   private readonly now: () => number;
+  private readonly botDelayMs: number;
+  private botTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  lastActiveAt: number;
+  endedAt: number | null = null;
 
   // ---- 文档 23 新增状态 ----
   private readonly minPlayers: number;
@@ -235,6 +252,8 @@ export class Room {
     this.mapFactory = opts.mapFactory ?? null;
     this.now = opts.now ?? (() => Date.now());
 
+    this.lastActiveAt = this.now();
+    this.botDelayMs = opts.botDelayMs ?? 450;
     const cap = opts.capacity ?? MIN_PLAYERS;
     this.targetPlayers = Math.max(2, Math.min(MAX_PLAYERS, Math.floor(cap)));
     this.boardKind = opts.board ? 'base' : recommendedBoard(this.targetPlayers);
@@ -283,6 +302,10 @@ export class Room {
     let n = 0;
     for (const m of this.members) if (m.connected) n++;
     return n;
+  }
+
+  get hasOnlineHuman(): boolean {
+    return this.sockets.size > 0;
   }
 
   get version(): number {
@@ -349,6 +372,7 @@ export class Room {
   setSettings(patch: Partial<RoomSettings>, seat?: number): boolean {
     if (this.settingsLocked) return false;
     if (seat !== undefined && seat !== this.hostSeat) return false;
+    this.lastActiveAt = this.now();
     if (typeof patch.setupGrant === 'boolean') this.settings.setupGrant = patch.setupGrant;
     return true;
   }
@@ -361,6 +385,7 @@ export class Room {
   lobbyPlayers(): LobbyPlayer[] {
     return this.members.map((m) => ({
       seat: m.seat, name: m.name, connected: m.connected, ready: m.ready,
+      ...(m.isBot ? { isBot: true } : {}),
     }));
   }
 
@@ -401,7 +426,8 @@ export class Room {
     this.configVersion += 1;
     this.changedBy = seat;
     this.changeReason = reason;
-    for (const m of this.members) m.ready = false;
+    this.lastActiveAt = this.now();
+    for (const m of this.members) m.ready = m.isBot;
     this.mapSnapshot = { ...this.mapSnapshot, boardVersion: this.configVersion };
   }
 
@@ -464,7 +490,8 @@ export class Room {
     this.configVersion = nextVersion;
     this.changedBy = opts.seat;
     this.changeReason = opts.reason;
-    for (const m of this.members) m.ready = false;
+    this.lastActiveAt = this.now();
+    for (const m of this.members) m.ready = m.isBot;
     this.board = board;
     this.mapSnapshot = snapshot;
     this.syncOrderToSeats();
@@ -547,10 +574,55 @@ export class Room {
   setReady(seat: number, ready: boolean): ConfigResult {
     if (this.settingsLocked) return { ok: false, reason: 'GAME_ALREADY_STARTED' };
     const m = this.members.find((x) => x.seat === seat);
-    if (!m) return { ok: false, reason: 'NOT_SEATED' };
+    if (!m || m.isBot) return { ok: false, reason: 'NOT_SEATED' };
+    this.lastActiveAt = this.now();
     m.ready = ready;
     // 准备态变化不是「配置变更」，不清别人的准备、不递增 configVersion
     this.broadcastLobbyConfig('READY');
+    return { ok: true };
+  }
+
+  addBot(seat: number, count = 1): ConfigResult {
+    const denied = this.checkConfigAuthority(seat);
+    if (denied) return denied;
+    if (!Number.isSafeInteger(count) || count < 1) return { ok: false, reason: 'BAD_PLAYER_COUNT' };
+    if (this.playerCount >= this.capacity) return { ok: false, reason: 'ROOM_FULL' };
+    const n = Math.min(count, this.capacity - this.playerCount);
+    let index = 1;
+    for (let i = 0; i < n; i++) {
+      while (this.seatOfName(`AI-${index}`) !== null) index++;
+      this.members.push({
+        isBot: true, seat: this.playerCount, name: `AI-${index++}`,
+        connected: true, ready: true, joinedAt: this.now(),
+      });
+    }
+    this.syncOrderToSeats();
+    this.bumpConfig(seat, 'ADD_BOT');
+    this.sync();
+    return { ok: true };
+  }
+
+  removeBot(seat: number, target: number): ConfigResult {
+    const denied = this.checkConfigAuthority(seat);
+    if (denied) return denied;
+    if (!this.members[target]?.isBot) return { ok: false, reason: 'NOT_BOT' };
+    // 引擎按连续下标找玩家。座位前移时同步迁移连接、房主和已排好的相对顺序。
+    this.members.splice(target, 1);
+    for (const member of this.members.slice(target)) {
+      const socket = this.sockets.get(member.seat);
+      this.sockets.delete(member.seat);
+      member.seat--;
+      if (socket) {
+        this.sockets.set(member.seat, socket);
+        socket.reseat?.(member.seat);
+      }
+    }
+    const updated = (s: number) => s > target ? s - 1 : s;
+    this.hostSeat = updated(seat);
+    this.actionOrder = this.actionOrder.filter((s) => s !== target).map(updated);
+    this.chatLog = this.chatLog.map((m) => ({ ...m, seat: updated(m.seat) }));
+    this.bumpConfig(this.hostSeat, 'REMOVE_BOT');
+    this.sync();
     return { ok: true };
   }
 
@@ -600,27 +672,32 @@ export class Room {
 
   /**
    * 入座规则（宁可简单可预测）：
-   * 1. 同名且原座位没人连着 → 视为重连，回到原座位（T7 的地基）
+   * 1. 同名且离线 → 凭原座位的重连凭证恢复
    * 2. 同名但座位有人连着 → SEAT_TAKEN，防止顶号
    * 3. 未开局 → 按入座顺序分配下一个空位；首位创建者成为房主
    * 4. 已开局 → 不再加人（观战留到后面）
    *
    * 文档 23：**取消满员自动开局**；满员只影响「可以开始」的判定。
    */
-  join(rawName: string, socket: SocketLike): JoinResult {
+  join(rawName: string, socket: SocketLike, reconnectToken?: string): JoinResult {
+    if (this.disposed) return { ok: false, reason: 'ROOM_FULL' };
     const bySeat = this.members.length;
     const name = normalizeName(rawName, bySeat);
 
     const existing = this.members.find((m) => m.name === name);
     if (existing) {
-      const live = this.sockets.get(existing.seat);
-      if (live && live !== socket) return { ok: false, reason: 'SEAT_TAKEN' };
+      if (existing.isBot) return { ok: false, reason: 'NAME_TAKEN' };
+      if (this.sockets.has(existing.seat)) return { ok: false, reason: 'SEAT_TAKEN' };
+      if (reconnectToken !== existing.reconnectToken) return { ok: false, reason: 'NAME_TAKEN' };
       this.sockets.set(existing.seat, socket);
       existing.connected = true;
-      if (this.game) this.game.players[existing.seat]!.name = name;
+      this.lastActiveAt = this.now();
       // 房主重连：恢复身份、清除断线计时
       if (existing.seat === this.hostSeat) this.hostDisconnectedAt = null;
-      return { ok: true, seat: existing.seat, view: this.viewOf(existing.seat), reclaimed: true };
+      return {
+        ok: true, seat: existing.seat, view: this.viewOf(existing.seat), reclaimed: true,
+        reconnectToken: existing.reconnectToken,
+      };
     }
 
     // 已开局优先返回 IN_PROGRESS：明确告诉客户端「中途不能加人」，
@@ -628,9 +705,10 @@ export class Room {
     if (this.game) return { ok: false, reason: 'IN_PROGRESS' };
     if (this.members.length >= this.targetPlayers) return { ok: false, reason: 'ROOM_FULL' };
 
-    const seat = this.members.length;
-    const finalName = normalizeName(rawName, seat);
-    this.members.push({ seat, name: finalName, connected: true, ready: false, joinedAt: this.now() });
+    const seat = bySeat;
+    const token = randomUUID();
+    this.lastActiveAt = this.now();
+    this.members.push({ isBot: false, seat, name, reconnectToken: token, connected: true, ready: false, joinedAt: this.lastActiveAt });
     this.sockets.set(seat, socket);
     if (this.hostSeat === null) {
       this.hostSeat = seat;
@@ -643,21 +721,14 @@ export class Room {
     if (this.autoStartOnFull && this.members.length === this.targetPlayers) {
       this.start(this.hostSeat ?? seat, this.configVersion);
     }
-    return { ok: true, seat, view: this.viewOf(seat), reclaimed: false };
-  }
-
-  reconnect(seat: number, socket: SocketLike): void {
-    const member = this.members.find((m) => m.seat === seat);
-    if (!member) return;
-    this.sockets.set(seat, socket);
-    member.connected = true;
-    if (seat === this.hostSeat) this.hostDisconnectedAt = null;
+    return { ok: true, seat, view: this.viewOf(seat), reclaimed: false, reconnectToken: token };
   }
 
   /** 断线不释放座位：可原座重连（T7）。房主断线开始按钮锁定，60 秒后移交。 */
   leave(seat: number): void {
     const member = this.members.find((m) => m.seat === seat);
-    if (!member) return;
+    if (!member || member.isBot || !member.connected) return;
+    this.lastActiveAt = this.now();
     this.sockets.delete(seat);
     member.connected = false;
     if (seat === this.hostSeat && !this.game) {
@@ -672,7 +743,7 @@ export class Room {
     const host = this.members.find((m) => m.seat === this.hostSeat);
     if (host?.connected) { this.hostDisconnectedAt = null; return; }
     const next = this.members
-      .filter((m) => m.connected && m.seat !== this.hostSeat)
+      .filter((m) => !m.isBot && m.connected && m.seat !== this.hostSeat)
       .sort((a, b) => a.joinedAt - b.joinedAt || a.seat - b.seat)[0];
     if (!next) return;
     this.hostSeat = next.seat;
@@ -715,8 +786,91 @@ export class Room {
       actionOrder: order,
     });
     this.seq += 1;
+    this.lastActiveAt = this.now();
     this.armSetupTimer();
+    this.scheduleBot();
     return { ok: true };
+  }
+
+  /** 先生成新盘，失败保留完整结算与重试机会。序号和报价 ID 不回绕。 */
+  rematch(seat: number): ConfigResult {
+    if (!this.isHost(seat)) return { ok: false, reason: 'NOT_HOST' };
+    if (this.game?.phase !== 'ended') return { ok: false, reason: 'GAME_NOT_ENDED' };
+    const made = this.tryGenerateMap(this.boardKind, this.configVersion + 1, 'REMATCH');
+    if (!made) return { ok: false, reason: 'BOARD_NOT_READY' };
+    this.clearGame();
+    // 新的一局从干净的聊天开始：旧局喊话不带进大厅与下一局
+    this.chatLog = [];
+    this.chatCooldown.clear();
+    this.seq++;
+    this.endedAt = null;
+    this.board = made.board;
+    this.mapSnapshot = made.snapshot;
+    this.bumpConfig(seat, 'REMATCH');
+    this.broadcastOffers('GAME_END');
+    this.broadcastSettings();
+    this.sync();
+    return { ok: true };
+  }
+
+  private clearGame(): void {
+    this.cancelBot();
+    // 选地和报价共用登记表的扫描时钟，清空截止时间与队列即解除调度。
+    this.setupDeadline = null;
+    this.game = null;
+    this.offers = [];
+    this.offersVersion++;
+    this.cooldown.clear();
+    this.expiredIds.clear();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearGame();
+    for (const socket of this.sockets.values()) socket.close?.();
+    this.sockets.clear();
+    this.members = [];
+    this.chatLog = [];
+    this.chatCooldown.clear();
+    this.hostSeat = null;
+    this.hostDisconnectedAt = null;
+    this.actionOrder = [];
+  }
+
+  private cancelBot(): void {
+    if (this.botTimer !== null) clearTimeout(this.botTimer);
+    this.botTimer = null;
+  }
+
+  /** 每房至多一个待执行动作。弃牌不受当前回合归属限制，欠牌只剩真人时等待。 */
+  private scheduleBot(): void {
+    this.cancelBot();
+    const game = this.game;
+    if (!game || game.phase === 'ended' || this.disposed) return;
+    const pending = Object.keys(game.pendingDiscards).map(Number);
+    const seat = pending.length ? pending.find((s) => this.members[s]?.isBot) : game.setup?.seat ?? game.current;
+    if (seat === undefined || !this.members[seat]?.isBot) return;
+    this.botTimer = setTimeout(() => {
+      this.botTimer = null;
+      if (this.game !== game || this.disposed) return;
+      // 可选的建造／兑换失败时退回最小推进动作，旧状态已提交则绝不重试。
+      for (const fallback of [false, true]) {
+        if (this.game !== game) return;
+        try {
+          const cmd = botCommand(this.board.geo, viewFor(this.board, game, seat), fallback);
+          if (!cmd) break;
+          const outcome = this.runCommand(seat, cmd, 'bot');
+          if (!outcome.ok) continue;
+          this.sync(outcome.events);
+          return;
+        } catch {
+          console.warn('[room] AI 行动异常', game.phase, seat);
+        }
+      }
+      if (this.game === game && game.phase === 'setup') this.autoPlace(seat);
+    }, this.botDelayMs);
+    this.botTimer.unref?.();
   }
 
   // -------------------------------------------------------------------------
@@ -799,7 +953,7 @@ export class Room {
 
     const step = this.game!.setup!.step;
     // 走同一规则入口（applyCommand），但标记为内部代放，避免超时检查递归
-    const outcome = this.command(seat, { type: 'PLACE_SETTLEMENT', seat, vertex, edge }, undefined, true);
+    const outcome = this.runCommand(seat, { type: 'PLACE_SETTLEMENT', seat, vertex, edge }, 'timeout');
     if (!outcome.ok) {
       this.setupDeadline = null;
       this.sendAll({ t: 'REJECT', reason: 'NO_LEGAL_PLACEMENT', detail: `系统代放被拒绝：${outcome.reason}` });
@@ -822,9 +976,15 @@ export class Room {
    * **座位以连接为准**：客户端 JSON 里的 seat 一律被覆盖，
    * 否则任何人改个数字就能替别人行动。
    */
-  command(seat: number, cmd: Command, rid?: string, internal = false): CommandOutcome {
+  command(seat: number, cmd: Command, rid?: string): CommandOutcome {
+    return this.runCommand(seat, cmd, 'client', rid);
+  }
+
+  private runCommand(
+    seat: number, cmd: Command, source: 'client' | 'timeout' | 'acceptedOffer' | 'bot', rid?: string,
+  ): CommandOutcome {
     const reject = (
-      reason: RejectReason | OfferRejectReason | LobbyRejectReason, detail?: string,
+      reason: RejectCode, detail?: string,
     ): CommandOutcome => {
       this.sendTo(seat, {
         t: 'REJECT', reason,
@@ -833,15 +993,19 @@ export class Room {
       });
       return { ok: false, reason, ...(detail ? { detail } : {}) };
     };
-    if (!this.isSeated(seat)) return reject('NOT_SEATED');
+    if (!this.isSeated(seat) || (source === 'client' && this.members[seat]?.isBot)) return reject('NOT_SEATED');
+    if (!isCommand(cmd)) return reject('BAD_MESSAGE');
+    if (cmd.type === 'TRADE_PLAYER' && source !== 'acceptedOffer') {
+      return reject('OFFER_FORBIDDEN', '玩家交易须由收件人接受报价');
+    }
     const game = this.game;
     if (!game) return reject('GAME_NOT_STARTED');
 
     // 文档 23 §7：deadline 到达后的迟到提交必须被拒绝，并返回最新状态。
     // 先用权威时钟结算超时（可能已代放），再裁决这条迟到命令。
-    // internal=true 是系统代放入口：它本身就是在结算超时，不能再次触发超时检查，
+    // source='timeout' 是系统代放入口：它本身就是在结算超时，不能再次触发超时检查，
     // 否则 advanceClock → autoPlace → command → advanceClock 会无限递归。
-    if (!internal && game.phase === 'setup' && this.setupDeadline && this.now() >= this.setupDeadline.deadline) {
+    if (source !== 'timeout' && game.phase === 'setup' && this.setupDeadline && this.now() >= this.setupDeadline.deadline) {
       const autoPlaced = this.advanceClock();
       if (autoPlaced) {
         this.sendTo(seat, { t: 'STATE', seq: this.seq, events: [], view: viewFor(this.board, this.game!, seat), timer: this.currentTimer });
@@ -864,6 +1028,9 @@ export class Room {
 
     this.game = result.state;
     this.seq += 1;
+    this.lastActiveAt = this.now();
+    if (this.game.phase === 'ended') this.endedAt = this.lastActiveAt;
+    this.scheduleBot();
 
     // 文档 23 §7：一次合法提交进入下一步骤，重新获得完整 180 秒；
     // 末位连续两次也各是一份独立预算。动画/广播不推迟计时。
@@ -989,8 +1156,11 @@ export class Room {
       return this.rejectOfferRequest(seat, 'OFFER_FORBIDDEN', rid);
     }
 
-    const give = sanitizeCount(rawGive);
-    const get = sanitizeCount(rawGet);
+    if (!isResourceBag(rawGive) || !isResourceBag(rawGet)) {
+      return this.rejectOfferRequest(seat, 'BAD_OFFER', rid);
+    }
+    const give = { ...rawGive };
+    const get = { ...rawGet };
     if (countOf(give) === 0 && countOf(get) === 0) {
       return this.rejectOfferRequest(seat, 'BAD_OFFER', rid, '交易内容为空');
     }
@@ -1012,6 +1182,7 @@ export class Room {
       createdAt: t, expiresAt: t + OFFER_TTL_MS,
       order: this.offerCounter,
     });
+    this.lastActiveAt = t;
     this.cooldown.set(seat, t + OFFER_SEND_COOLDOWN_MS);
     this.offersVersion += 1;
     this.broadcastOffers(replaced ? 'REPLACED' : 'CREATED', id);
@@ -1048,13 +1219,13 @@ export class Room {
       return this.rejectOfferRequest(seat, 'DISCARD_PENDING', rid);
     }
 
-    const outcome = this.command(offer.from, {
+    const outcome = this.runCommand(offer.from, {
       type: 'TRADE_PLAYER',
       seat: offer.from,
       withPlayer: offer.to,
       give: offer.give,
       get: offer.get,
-    }, rid);
+    }, 'acceptedOffer', rid);
     if (!outcome.ok) {
       return {
         ok: false, reason: outcome.reason,
@@ -1077,6 +1248,7 @@ export class Room {
     if (offer.to !== seat) return this.rejectOfferRequest(seat, 'OFFER_NOT_FOR_YOU', rid);
     this.offers = this.offers.filter((o) => o.id !== offerId);
     this.offersVersion += 1;
+    this.lastActiveAt = this.now();
     this.broadcastOffers('REJECTED', offerId);
     return { ok: true, offerId };
   }
@@ -1089,8 +1261,54 @@ export class Room {
     if (offer.from !== seat) return this.rejectOfferRequest(seat, 'OFFER_FORBIDDEN', rid);
     this.offers = this.offers.filter((o) => o.id !== offerId);
     this.offersVersion += 1;
+    this.lastActiveAt = this.now();
     this.broadcastOffers('CANCELLED', offerId);
     return { ok: true, offerId };
+  }
+
+  // -------------------------------------------------------------------------
+  // 局内聊天（阶段三）：仅入座真人可发、1 秒冷却、广播全员、保留最近 50 条
+  // -------------------------------------------------------------------------
+
+  /** 供 WELCOME 同步的聊天历史（副本，调用方不能改到房间内部状态） */
+  get chatHistory(): ChatMessage[] {
+    return this.chatLog.map((m) => ({ ...m }));
+  }
+
+  private rejectChat(seat: number, reason: RejectCode, detail?: string): ChatOutcome {
+    this.sendTo(seat, {
+      t: 'REJECT', reason,
+      ...(detail ? { detail } : {}),
+    });
+    return { ok: false, reason, ...(detail ? { detail } : {}) };
+  }
+
+  /**
+   * 发言。文本规范化只有一份实现（协议层的 normalizeChatText），
+   * 这里只裁决「谁能发」与「发得多快」：
+   * - 未入座 / AI 座位 → NOT_SEATED
+   * - 文本不合法（理论上已被解码层拦掉，防御性再查一次）→ BAD_MESSAGE
+   * - 距上次发言不足 CHAT_COOLDOWN_MS → CHAT_COOLDOWN（冷却只在成功发言后更新）
+   */
+  say(seat: number, rawText: string): ChatOutcome {
+    const member = this.members.find((m) => m.seat === seat);
+    if (!member?.connected || member.isBot || !this.sockets.has(seat)) return this.rejectChat(seat, 'NOT_SEATED');
+    const text = normalizeChatText(rawText);
+    if (text === null) return this.rejectChat(seat, 'BAD_MESSAGE', '聊天内容为空、超长或含控制字符');
+    const t = this.now();
+    const until = this.chatCooldown.get(member) ?? 0;
+    if (t < until) {
+      return this.rejectChat(seat, 'CHAT_COOLDOWN', `请等待 ${Math.ceil((until - t) / 1000)} 秒后再发`);
+    }
+    this.chatCooldown.set(member, t + CHAT_COOLDOWN_MS);
+    const message: ChatMessage = {
+      id: ++this.chatCounter, seat, name: member.name, text, at: t,
+    };
+    this.chatLog.push(message);
+    if (this.chatLog.length > CHAT_HISTORY_LIMIT) this.chatLog.splice(0, this.chatLog.length - CHAT_HISTORY_LIMIT);
+    this.lastActiveAt = t;
+    this.sendAll({ t: 'CHAT_MSG', ...message });
+    return { ok: true, message };
   }
 
   // -------------------------------------------------------------------------
@@ -1112,14 +1330,14 @@ export class Room {
   sync(events: GameEvent[] = []): void {
     const game = this.game;
     if (!game) {
-      this.sendAll({
-        t: 'LOBBY',
-        roomId: this.id,
-        capacity: this.capacity,
-        players: this.lobbyPlayers(),
-        lobby: this.lobbyConfig(),
-        map: this.mapSnapshot,
-      });
+      const players = this.lobbyPlayers();
+      const lobby = this.lobbyConfig();
+      for (const [seat, socket] of this.sockets) {
+        socket.send(encode({
+          t: 'LOBBY', roomId: this.id, capacity: this.capacity, seat, players, lobby,
+          map: this.mapSnapshot, view: null, stateSeq: this.seq,
+        }));
+      }
       return;
     }
     const timer = this.currentTimer;
@@ -1151,32 +1369,51 @@ export function normalizeRoomId(raw: string): string | null {
   return ROOM_ID_RE.test(id) ? id : null;
 }
 
-export class RoomRegistry {
-  private rooms = new Map<string, Room>();
-  private readonly capacity: number;
-  private readonly maxRooms: number;
-  private readonly board: Board | undefined;
-  private readonly now: () => number;
-  private readonly autoStartOnFull: boolean;
-  private readonly minPlayers: number;
-  private readonly skipReadyCheck: boolean;
-  private readonly seed: string | undefined;
-  private readonly mapFactory: NonNullable<RoomOptions['mapFactory']> | null;
+export interface RoomRegistryOptions extends RoomOptions {
+  maxRooms?: number;
+  emptyTtlMs?: number;
+  endedTtlMs?: number;
+  sweepIntervalMs?: number;
+}
 
-  constructor(opts: {
-    capacity?: number; maxRooms?: number; board?: Board; now?: () => number;
-    autoStartOnFull?: boolean; minPlayers?: number; skipReadyCheck?: boolean; seed?: string;
-    mapFactory?: RoomOptions['mapFactory'];
-  } = {}) {
-    this.capacity = opts.capacity ?? MIN_PLAYERS;
-    this.maxRooms = opts.maxRooms ?? 64;
-    this.board = opts.board;
+const DEFAULT_TTL_MS = 30 * 60_000;
+
+export class RoomRegistry {
+  private readonly rooms = new Map<string, Room>();
+  private readonly maxRooms: number;
+  private readonly now: () => number;
+  private readonly emptyTtlMs: number;
+  private readonly endedTtlMs: number;
+  private readonly scanTimer: ReturnType<typeof setInterval>;
+  private readonly roomOptions: RoomOptions;
+
+  constructor(opts: RoomRegistryOptions = {}) {
+    const { maxRooms = 64, emptyTtlMs = DEFAULT_TTL_MS, endedTtlMs = DEFAULT_TTL_MS,
+      sweepIntervalMs = 1000, ...roomOptions } = opts;
+    this.roomOptions = roomOptions;
+    this.maxRooms = maxRooms;
     this.now = opts.now ?? (() => Date.now());
-    this.autoStartOnFull = opts.autoStartOnFull ?? false;
-    this.minPlayers = opts.minPlayers ?? MIN_PLAYERS;
-    this.skipReadyCheck = opts.skipReadyCheck ?? false;
-    this.seed = opts.seed;
-    this.mapFactory = opts.mapFactory ?? null;
+    this.emptyTtlMs = emptyTtlMs;
+    this.endedTtlMs = endedTtlMs;
+    this.scanTimer = setInterval(() => {
+      this.sweepExpired();
+      for (const room of this.rooms.values()) room.purgeExpired();
+    }, sweepIntervalMs);
+    this.scanTimer.unref?.();
+  }
+
+  sweepExpired(): void {
+    const now = this.now();
+    for (const room of this.rooms.values()) {
+      const idle = !room.hasOnlineHuman && now - room.lastActiveAt >= this.emptyTtlMs;
+      const ended = room.endedAt !== null && now - room.endedAt >= this.endedTtlMs;
+      if (idle || ended) this.delete(room.id);
+    }
+  }
+
+  dispose(): void {
+    clearInterval(this.scanTimer);
+    for (const id of this.rooms.keys()) this.delete(id);
   }
 
   get size(): number {
@@ -1187,17 +1424,8 @@ export class RoomRegistry {
   private makeRoom(id: string, players?: number): Room {
     const target = typeof players === 'number' && Number.isFinite(players)
       ? Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, Math.floor(players)))
-      : this.capacity;
-    return new Room(id, {
-      capacity: target,
-      board: this.board,
-      now: this.now,
-      autoStartOnFull: this.autoStartOnFull,
-      minPlayers: this.minPlayers,
-      skipReadyCheck: this.skipReadyCheck,
-      seed: this.seed,
-      mapFactory: this.mapFactory,
-    });
+      : this.roomOptions.capacity;
+    return new Room(id, { ...this.roomOptions, capacity: target, now: this.now });
   }
 
   /**
@@ -1208,6 +1436,7 @@ export class RoomRegistry {
   create(
     id: string, players?: number,
   ): { ok: true; room: Room } | { ok: false; reason: 'ROOM_EXISTS' | 'ROOM_LIMIT' } {
+    if (this.rooms.size >= this.maxRooms || this.rooms.has(id)) this.sweepExpired();
     if (this.rooms.has(id)) return { ok: false, reason: 'ROOM_EXISTS' };
     if (this.rooms.size >= this.maxRooms) return { ok: false, reason: 'ROOM_LIMIT' };
     const room = this.makeRoom(id, players);
@@ -1222,10 +1451,8 @@ export class RoomRegistry {
   getOrCreate(id: string, players?: number): Room | null {
     const hit = this.rooms.get(id);
     if (hit) return hit;
-    if (this.rooms.size >= this.maxRooms) return null;
-    const room = this.makeRoom(id, players);
-    this.rooms.set(id, room);
-    return room;
+    const result = this.create(id, players);
+    return result.ok ? result.room : null;
   }
 
   get(id: string): Room | undefined {
@@ -1234,7 +1461,11 @@ export class RoomRegistry {
 
   /** F1：CREATE 后紧接入座失败时撤掉刚建的空房间，避免留下孤儿房间 */
   delete(id: string): boolean {
-    return this.rooms.delete(id);
+    const room = this.rooms.get(id);
+    if (!room) return false;
+    this.rooms.delete(id);
+    room.dispose();
+    return true;
   }
 
   list(): Room[] {

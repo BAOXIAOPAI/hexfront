@@ -228,6 +228,54 @@ describe('打出发展卡', () => {
     expect(r.state.players[0]!.resources.ore).toBe(1);
   });
 
+  it('丰饶拒绝数量错误、空位和未知资源，仍可重选两张相同资源', () => {
+    const { board, state } = setupGame();
+    state.players[0]!.devCards.push({ card: 'plenty', playable: true });
+    const before = structuredClone(state);
+    for (const resources of [undefined, null, {}, [], new Array(2), ['ore'], ['ore', 'gold'], ['ore', 'ore', 'ore']]) {
+      expect(applyCommand(board, state, { type: 'PLAY_PLENTY', seat: 0, resources: resources as never }))
+        .toMatchObject({ ok: false, reason: 'INVALID_TARGET' });
+    }
+    expect(state).toEqual(before);
+    const result = applyCommand(board, state, { type: 'PLAY_PLENTY', seat: 0, resources: ['ore', 'ore'] });
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.state.players[0]!.resources.ore).toBe(before.players[0]!.resources.ore + 2);
+  });
+
+  it('筑路拒绝异常数组、无效边和全部被占的边，不消耗卡或出牌机会', () => {
+    const { board, state } = setupGame();
+    state.players[0]!.devCards.push({ card: 'roadbuilding', playable: true });
+    const taken = Object.keys(state.roads).slice(0, 2);
+    const before = structuredClone(state);
+    for (const edges of [undefined, null, {}, [], [null], [taken[0], undefined], [...taken, taken[0]], taken]) {
+      expect(applyCommand(board, state, { type: 'PLAY_ROAD_BUILDING', seat: 0, edges: edges as never }))
+        .toMatchObject({ ok: false, reason: 'INVALID_TARGET' });
+    }
+    expect(applyCommand(board, state, { type: 'PLAY_ROAD_BUILDING', seat: 0, edges: ['1,2|3,4'] }))
+      .toMatchObject({ ok: false, reason: 'UNKNOWN_EDGE' });
+    expect(state).toEqual(before);
+  });
+
+  it('筑路可按顺序接出两条路，阻断时保留能建成的一条', () => {
+    const { board, state } = setupGame();
+    state.players[0]!.devCards.push({ card: 'roadbuilding', playable: true });
+    const first = board.geo.edgeKeys[0]!;
+    const { a, b } = board.geo.edges[first]!;
+    const second = board.geo.vertices[b]!.edges.find((e) => e !== first)!;
+    state.buildings = { [a]: { owner: 0, city: false } };
+    state.roads = {};
+    const play = () => applyCommand(board, state, { type: 'PLAY_ROAD_BUILDING', seat: 0, edges: [first, second] });
+    const both = play();
+    if (!both.ok) throw new Error(both.reason);
+    expect(both.state.roads).toEqual({ [first]: 0, [second]: 0 });
+    expect(both.state.players[0]!.devCards).toHaveLength(0);
+    state.buildings[b] = { owner: 1, city: true };
+    const one = play();
+    if (!one.ok) throw new Error(one.reason);
+    expect(one.state.roads).toEqual({ [first]: 0 });
+    expect(one.state.players[0]!.devPlayedThisTurn).toBe(true);
+  });
+
   it('筑路可以免费放置道路', () => {
     const { board, state } = setupGame();
     const s = structuredClone(give(state, 0));

@@ -38,13 +38,23 @@ export function setupInfo(view: PlayerView): SetupInfo | null {
   };
 }
 
+/** 文案显示正在摆第几步，进度圆点仍按 step 标记已完成的次数。 */
+export function setupStepLabel({ step, total }: SetupInfo): string {
+  return `${Math.min(step + 1, total)} / ${total}`;
+}
+
 /**
  * 逐步的座位序列，用于画摆位进度条。
  * 直接复用引擎的蛇形顺序，前端不再复制一份 0,1,2,3,3,2,1,0 的推导。
  */
 export function setupSeats(view: PlayerView): number[] {
   const n = view.players.length;
-  return n > 0 ? setupSequence(n) : [];
+  return n > 0 ? setupSequence(n, view.actionOrder) : [];
+}
+
+/** 摆位期间 current 仍是首位玩家，行动者由 setup 单独推进。 */
+export function actingSeat(view: PlayerView): number {
+  return view.phase === 'setup' && view.setup ? view.setup.seat : view.current;
 }
 
 /** 该路口是否还能落村：空着，且不与任何已有建筑相邻（含自己的） */

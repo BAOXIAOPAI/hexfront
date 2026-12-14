@@ -39,6 +39,20 @@ function setAll(state: GameState, res: Partial<ResourceCount>[]): GameState {
   return next;
 }
 
+describe('弃牌资源袋校验', () => {
+  it('数量相加正确也拒绝负数、小数和未知资源，保留待弃牌状态', () => {
+    const { board, state } = setupGame();
+    const s = setAll(state, [{ wood: 6, ore: 2 }]);
+    s.pendingDiscards = { 0: 4 };
+    const before = structuredClone(s);
+    for (const resources of [null, undefined, { wood: 5, ore: -1 }, { wood: 3.5, ore: 0.5 }, { wood: 4, gold: 1 }]) {
+      expect(applyCommand(board, s, { type: 'DISCARD', seat: 0, resources: resources as never }))
+        .toMatchObject({ ok: false, reason: 'INVALID_TARGET' });
+    }
+    expect(s).toEqual(before);
+  });
+});
+
 describe('弃牌取整规则（V-9）', () => {
   it('7 张以下不弃', () => {
     expect(discardCount(7)).toBe(0);

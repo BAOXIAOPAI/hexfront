@@ -32,14 +32,17 @@ function productRoom(opts: { capacity?: number; clock?: { t: number } } = {}) {
     now: () => clock.t,
   });
   const sockets: FakeSocket[] = [];
+  const tokens: string[] = [];
   const names = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛'];
   return {
-    room, sockets, clock,
+    room, sockets, clock, tokens,
     join(n = 1) {
       for (let i = 0; i < n; i++) {
         const s = new FakeSocket(names[sockets.length]!);
         sockets.push(s);
-        expect(room.join(names[sockets.length - 1]!, s).ok).toBe(true);
+        const joined = room.join(names[sockets.length - 1]!, s);
+        if (!joined.ok) throw new Error(joined.reason);
+        tokens.push(joined.reconnectToken);
       }
     },
     version: () => room.lobbyConfig().configVersion,
@@ -129,7 +132,7 @@ describe('房主权限（L-1）', () => {
     p.clock.t += HOST_GRACE_MS + 1;
     p.room.advanceClock();
     expect(p.room.lobbyConfig().hostSeat).toBe(1);
-    p.room.reconnect(0, new FakeSocket('back'));
+    expect(p.room.join('甲', new FakeSocket('back'), p.tokens[0]).ok).toBe(true);
     expect(p.room.lobbyConfig().hostSeat).toBe(1);
   });
 });
@@ -162,7 +165,7 @@ describe('准备与手动开始（L-1，取消满员自动开局）', () => {
     for (let s = 0; s < 4; s++) p.room.setReady(s, true);
     p.room.leave(3);                                  // 在线状态变化
     expect(p.room.lobbyConfig().ready[3]).toBe(true); // 不无故清准备
-    p.room.reconnect(3, p.sockets[3]!);
+    expect(p.room.join('丁', p.sockets[3]!, p.tokens[3]).ok).toBe(true);
     expect(p.room.lobbyConfig().ready[3]).toBe(true);
   });
 
@@ -294,7 +297,7 @@ describe('排序与身份隔离（L-4）', () => {
     for (let s = 0; s < 4; s++) p.room.setReady(s, true);
     p.room.start(0, p.version());
     p.room.leave(2);
-    const reconnected = p.room.join('丙', new FakeSocket('丙-back'));
+    const reconnected = p.room.join('丙', new FakeSocket('丙-back'), p.tokens[2]);
     expect(reconnected.ok).toBe(true);
     if (reconnected.ok) expect(reconnected.seat).toBe(2);
     expect(p.room.viewOf(2)!.viewer).toBe(2);

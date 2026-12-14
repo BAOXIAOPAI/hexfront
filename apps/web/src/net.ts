@@ -4,7 +4,7 @@
  * 三条纪律：
  * 1. 一切变更都是 COMMAND，本地绝不改状态
  * 2. 连接必须带 sharecode（平台反向代理靠它鉴权）
- * 3. 断线自动重连，并用同名 JOIN 回到原座位
+ * 3. 断线自动重连，凭房间、昵称和座位凭证回到原座位
  */
 
 import type { Command, ResourceCount } from '@hexfront/engine';
@@ -78,7 +78,14 @@ export interface Identity {
   intent?: 'create' | 'join';
 }
 
+// 同一浏览器的多个标签页可以用不同名字加入同一个房间，凭证也要分开保存。
+function tokenKey({ roomId, name }: Identity): string {
+  const normalizedName = name.trim().replace(/\s+/g, ' ').slice(0, 16);
+  return `hexfront:token:${roomId.trim().toLowerCase()}:${normalizedName}`;
+}
+
 export class GameClient {
+  #reconnectToken?: string;
   private socket: WebSocket | null = null;
   private retry = 0;
   private closedByUser = false;
@@ -119,10 +126,12 @@ export class GameClient {
   }
 
   setName(name: string): void {
+    if (this.identity.name !== name) this.#reconnectToken = undefined;
     this.identity = { ...this.identity, name };
   }
 
   setRoom(roomId: string): void {
+    if (this.identity.roomId !== roomId) this.#reconnectToken = undefined;
     this.identity = { ...this.identity, roomId };
   }
 
@@ -264,14 +273,24 @@ export class GameClient {
       // 只在首次成功后由 WELCOME 处理降级；这里先不预置，避免创建失败被永久降级。
       return;
     }
+    let token = this.#reconnectToken;
+    if (!token) {
+      try { token = localStorage.getItem(tokenKey(this.identity)) ?? undefined; }
+      catch { /* 浏览器禁用存储时仍允许首次入座 */ }
+    }
     this.transmit({
       t: 'JOIN', roomId: this.identity.roomId, name: this.identity.name, v: PROTOCOL_VERSION,
+      ...(token ? { reconnectToken: token } : {}),
     });
   }
 
   /** WELCOME 到达：创建链路完成，后续重连一律按 JOIN 回原座位 */
-  markJoined(): void {
-    this.identity = { ...this.identity, intent: 'join', players: undefined };
+  private markJoined(msg: Extract<ServerMessage, { t: 'WELCOME' }>): void {
+    this.identity = { ...this.identity, roomId: msg.roomId, intent: 'join', players: undefined };
+    if (typeof msg.reconnectToken !== 'string' || !msg.reconnectToken) return;
+    this.#reconnectToken = msg.reconnectToken;
+    try { localStorage.setItem(tokenKey(this.identity), msg.reconnectToken); }
+    catch { /* 保存失败时，当前页面仍可用内存凭证重连 */ }
   }
 
   start(configVersion?: number): void {
@@ -289,6 +308,22 @@ export class GameClient {
 
   rerollMap(configVersion: number): void {
     this.send({ t: 'REROLL_MAP', configVersion });
+  }
+
+  addBot(count?: number): void {
+    this.send({ t: 'ADD_BOT', ...(count === undefined ? {} : { count }) });
+  }
+
+  removeBot(seat: number): void {
+    this.send({ t: 'REMOVE_BOT', seat });
+  }
+
+  rematch(): void {
+    this.send({ t: 'REMATCH' });
+  }
+
+  chat(text: string): void {
+    this.send({ t: 'CHAT', text });
   }
 
   ready(value: boolean): void {
@@ -400,10 +435,9 @@ export class GameClient {
         return;
       }
       // 先把 WELCOME 的权威 view / snapshot / stateSeq 交给 UI 落地，再宣布核对完成
+      if (msg.t === 'WELCOME') this.markJoined(msg);
       this.handlers.onMessage(msg);
       if (msg.t === 'WELCOME') {
-        // F1：创建链路已完成；之后所有重连都按 JOIN 回原座位，绝不重复 CREATE
-        this.markJoined();
         this.seatTakenRetries = 0;
         this.finishReconcile();
       }

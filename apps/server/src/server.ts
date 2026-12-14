@@ -11,8 +11,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { Board } from '@hexfront/engine';
-import { Room, RoomRegistry, normalizeRoomId } from './room.js';
+import { Room, RoomRegistry, normalizeRoomId, type JoinResult, type RoomRegistryOptions, type SocketLike } from './room.js';
 import { decodeClientMessage, encode, PROTOCOL_VERSION, type ServerMessage } from './protocol.js';
 
 const MIME: Record<string, string> = {
@@ -59,11 +58,8 @@ function webRoot(): string | null {
   return null;
 }
 
-/** 把 URL 路径映射到磁盘文件；不存在或越界返回 null */
-function resolveWebFile(pathname: string): string | null {
-  const root = webRoot();
-  if (!root) return null;
-
+/** root 是已规范化的绝对目录，必须按完整路径段匹配。 */
+export function resolvePublicPath(root: string, pathname: string): string | null {
   let clean: string;
   try {
     clean = decodeURIComponent(pathname);
@@ -73,7 +69,14 @@ function resolveWebFile(pathname: string): string | null {
 
   const rel = clean === '/' ? 'index.html' : clean.replace(/^\/+/, '');
   const abs = path.resolve(root, rel);
-  if (!abs.startsWith(root)) return null; // 防路径穿越
+  return abs === root || abs.startsWith(root + path.sep) ? abs : null;
+}
+
+function resolveWebFile(pathname: string): string | null {
+  const root = webRoot();
+  if (!root) return null;
+  const abs = resolvePublicPath(root, pathname);
+  if (!abs) return null;
 
   try {
     if (!fs.statSync(abs).isFile()) return null;
@@ -101,19 +104,11 @@ function serveFile(res: http.ServerResponse, file: string): void {
   }
 }
 
-export interface AppServerOptions {
+export interface AppServerOptions extends RoomRegistryOptions {
   port?: number;
   host?: string;
-  /** 房间座位上限（初始目标人数，4–8） */
-  capacity?: number;
   /** 心跳间隔，0 关闭（测试用） */
   heartbeatMs?: number;
-  /** 内部测试夹具：满员自动开局 / 降低最少人数 / 跳过准备检查 */
-  autoStartOnFull?: boolean;
-  minPlayers?: number;
-  skipReadyCheck?: boolean;
-  /** 内部测试夹具：注入固定棋盘（旧 WS 集成测试断言依赖 MAP_4P 几何） */
-  board?: Board;
 }
 
 interface Session {
@@ -124,12 +119,13 @@ interface Session {
 /** F1：CREATE / JOIN 入座成功后共用同一份权威 WELCOME，避免两条路径漂移 */
 function sendWelcome(
   reply: (msg: ServerMessage) => void,
-  room: Room, seat: number, view: import('@hexfront/engine').PlayerView | null,
+  room: Room, { seat, view, reconnectToken }: Extract<JoinResult, { ok: true }>,
 ): void {
   reply({
     t: 'WELCOME',
     roomId: room.id,
     seat,
+    reconnectToken,
     capacity: room.capacity,
     players: room.lobbyPlayers(),
     view,
@@ -137,10 +133,13 @@ function sendWelcome(
     snapshot: room.snapshot(),
     stateSeq: room.version,
     // 文档 23：大厅/地图/计时权威快照，刷新与重连都不重置 deadline
+    hostSeat: room.lobbyConfig().hostSeat,
     lobby: room.started ? null : room.lobbyConfig(),
     map: room.map,
     timer: room.currentTimer,
     settings: room.roomSettings,
+    // 阶段三：最近聊天记录随 WELCOME 同步，重连/刷新后消息流不丢
+    chat: room.chatHistory,
   });
 }
 
@@ -167,14 +166,8 @@ const HEALTH_PLACEHOLDER = `<!doctype html>
 <p>WebSocket 已就绪，等待前端构建产物</p></div></body></html>`;
 
 export function createAppServer(opts: AppServerOptions = {}): AppServer {
-  const registry = new RoomRegistry({
-    capacity: opts.capacity,
-    autoStartOnFull: opts.autoStartOnFull,
-    minPlayers: opts.minPlayers,
-    skipReadyCheck: opts.skipReadyCheck,
-    board: opts.board,
-  });
-  const heartbeatMs = opts.heartbeatMs ?? 30_000;
+  const { port = 8787, host = '0.0.0.0', heartbeatMs = 30_000, ...roomOptions } = opts;
+  const registry = new RoomRegistry(roomOptions);
 
   const httpServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -217,16 +210,21 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
   const wss = new WebSocketServer({ server: httpServer, maxPayload: 64 * 1024 });
   const sessions = new Map<WebSocket, Session>();
 
-  // 过期报价的清理广播 + 选地 180 秒计时推进 + 房主断线移交：
-  // 不依赖客户端恰好发一条消息，闲置房间也能同步「已过期」并准时触发系统代放。
-  // 成交判定不依赖这个定时器（acceptOffer 每次都会用服务端时钟复查 expiresAt）。
-  const purgeTimer = setInterval(() => {
-    for (const room of registry.list()) room.purgeExpired();
-  }, 1000);
-  purgeTimer.unref?.();
-  httpServer.once('close', () => clearInterval(purgeTimer));
+  httpServer.once('close', () => registry.dispose());
+  wss.once('close', () => registry.dispose());
 
   wss.on('connection', (ws: WebSocket) => {
+    const socket: SocketLike = {
+      send(data) { if (ws.readyState === ws.OPEN) ws.send(data); },
+      reseat(seat) {
+        const session = sessions.get(ws);
+        if (session) session.seat = seat;
+      },
+      close() {
+        sessions.delete(ws);
+        ws.close(4001, 'ROOM_EXPIRED');
+      },
+    };
     // 每条连接独立的存活标记，心跳失败就断，避免半开连接占着座位
     let alive = true;
     ws.on('pong', () => {
@@ -241,7 +239,7 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
       if (ws.readyState === ws.OPEN) ws.send(encode(msg));
     };
 
-    ws.on('message', (raw) => {
+    const handleMessage = (raw: string): void => {
       const arrivedAt = Date.now();
       if (arrivedAt - windowStart > 1000) {
         windowStart = arrivedAt;
@@ -252,12 +250,17 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
         return;
       }
 
-      const msg = decodeClientMessage(raw.toString());
+      const msg = decodeClientMessage(raw);
       if (!msg) {
-        reply({ t: 'JOIN_FAILED', reason: 'BAD_MESSAGE' });
+        reply({ t: 'REJECT', reason: 'BAD_MESSAGE' });
         return;
       }
 
+      // 单连接只拥有一个座位，避免重复入座后留下永远在线的旧成员。
+      if ((msg.t === 'JOIN' || msg.t === 'CREATE') && sessions.has(ws)) {
+        reply({ t: 'REJECT', reason: 'BAD_MESSAGE' });
+        return;
+      }
       switch (msg.t) {
         case 'PING':
           reply({ t: 'PONG', id: msg.id });
@@ -278,14 +281,14 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
           }
           // 创建成功后立刻入座该连接；首位入座者由 Room.join 授予 hostSeat。
           // 若这里入座失败（极端畸形名字等），把刚建的空房间撤掉，避免留下孤儿房间。
-          const result = made.room.join(msg.name, { send: (data) => ws.send(data) });
+          const result = made.room.join(msg.name, socket);
           if (!result.ok) {
             registry.delete(roomId);
             reply({ t: 'JOIN_FAILED', reason: result.reason });
             return;
           }
           sessions.set(ws, { room: made.room, seat: result.seat });
-          sendWelcome(reply, made.room, result.seat, result.view);
+          sendWelcome(reply, made.room, result);
           made.room.broadcastSettings();
           made.room.sync();
           return;
@@ -304,13 +307,13 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
             reply({ t: 'JOIN_FAILED', reason: 'ROOM_NOT_FOUND' });
             return;
           }
-          const result = room.join(msg.name, { send: (data) => ws.send(data) });
+          const result = room.join(msg.name, socket, msg.reconnectToken);
           if (!result.ok) {
             reply({ t: 'JOIN_FAILED', reason: result.reason });
             return;
           }
           sessions.set(ws, { room, seat: result.seat });
-          sendWelcome(reply, room, result.seat, result.view);
+          sendWelcome(reply, room, result);
           // 房间设置是权威值：新入座/重连都要同步一次
           room.broadcastSettings();
           room.sync();
@@ -362,6 +365,18 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
           return;
         }
 
+        case 'ADD_BOT':
+        case 'REMOVE_BOT':
+        case 'REMATCH': {
+          const session = sessions.get(ws);
+          if (!session) { reply({ t: 'REJECT', reason: 'NOT_SEATED' }); return; }
+          const { room, seat } = session;
+          const out = msg.t === 'ADD_BOT' ? room.addBot(seat, msg.count)
+            : msg.t === 'REMOVE_BOT' ? room.removeBot(seat, msg.seat) : room.rematch(seat);
+          if (!out.ok) reply({ t: 'REJECT', reason: out.reason });
+          return;
+        }
+
         case 'READY': {
           const session = sessions.get(ws);
           if (!session) { reply({ t: 'REJECT', reason: 'NOT_SEATED' }); return; }
@@ -393,6 +408,18 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
             return;
           }
           session.room.makeOffer(session.seat, msg.to, msg.give, msg.get, msg.rid);
+          return;
+        }
+
+        // 阶段三：局内聊天。文本长度/类型已由 decodeClientMessage 严格校验，
+        // 这里只裁决座位与冷却；成功由 Room.say 广播 CHAT_MSG 并刷新 lastActiveAt。
+        case 'CHAT': {
+          const session = sessions.get(ws);
+          if (!session) {
+            reply({ t: 'REJECT', reason: 'NOT_SEATED' });
+            return;
+          }
+          session.room.say(session.seat, msg.text);
           return;
         }
 
@@ -459,7 +486,16 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
         }
 
         default:
-          reply({ t: 'JOIN_FAILED', reason: 'BAD_MESSAGE' });
+          reply({ t: 'REJECT', reason: 'BAD_MESSAGE' });
+      }
+    };
+
+    ws.on('message', (raw) => {
+      try {
+        handleMessage(raw.toString());
+      } catch {
+        // 隔离单条消息，不把异常内容或原始报文回传。
+        reply({ t: 'REJECT', reason: 'BAD_MESSAGE' });
       }
     });
 
@@ -498,8 +534,6 @@ export function createAppServer(opts: AppServerOptions = {}): AppServer {
     registry,
     httpServer,
     async listen(): Promise<number> {
-      const port = opts.port ?? 8787;
-      const host = opts.host ?? '0.0.0.0';
       await new Promise<void>((resolve, reject) => {
         httpServer.once('error', reject);
         httpServer.listen(port, host, () => {

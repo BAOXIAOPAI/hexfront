@@ -1877,6 +1877,13 @@ body {
   border: 1.5px solid #e6d6c0; border-radius: 10px; background: #fffdf8; font-size: 12px;
 }
 .lb-seat.open { border-style: dashed; background: transparent; color: var(--muted); }
+.lb-bot-actions, .lb-play-actions { display: flex; gap: 8px; margin-top: 8px; }
+.lb-bot-actions .btn, .lb-play-actions .btn { flex: 1; min-height: 36px; }
+.lb-bot-tag { font-size: 11px; font-weight: 800; color: #205849; background: #def0e3; border-radius: 5px; padding: 2px 5px; }
+.lb-remove { flex: none; font-size: 11px; color: #953b2a; border: 1px solid #d8bba9; background: #fff6ee; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.lb-remove:hover { background: #f9e5d7; }
+#end-reopen { position: absolute; z-index: 39; top: 74px; left: 50%; transform: translateX(-50%); }
+#end-wait { margin: 12px 0 0; color: var(--muted); }
 .lb-ava {
   width: 24px; height: 24px; flex: none; border-radius: 50%; display: grid; place-items: center;
   background: var(--c, #B9A48C); color: #fff; font-size: 11px; font-weight: 700;
@@ -1948,8 +1955,7 @@ body {
 .lb-timer b { font-family: var(--font-title); font-size: 22px; color: var(--ink); font-variant-numeric: tabular-nums; }
 .lb-timer b.urgent { color: #C8503F; }
 .lb-timer small { font-size: 10px; color: var(--muted); margin-left: auto; }
-.lb-ready, .lb-start { margin-top: 12px !important; }
-.lb-start { margin-top: 8px !important; }
+.lb-play-actions .btn { margin-top: 4px; }
 
 /* 文档 23：入房表单人数选择 / 摆位倒计时 */
 .field select {

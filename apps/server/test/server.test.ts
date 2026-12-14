@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import path from 'node:path';
 import WebSocket from 'ws';
 import { buildBoard, MAP_4P, type PlayerView } from '@hexfront/engine';
 
 // 集成测试要断言确定的骰子点数；服务端子进程会继承这个开关
 process.env.HEXFONT_FAKE_DICE = '1';
-import { createAppServer, type AppServer } from '../src/server.js';
+import { createAppServer, resolvePublicPath, type AppServer } from '../src/server.js';
 import { PROTOCOL_VERSION, type ClientMessage, type ServerMessage } from '../src/protocol.js';
 
 /**
@@ -111,7 +112,53 @@ function findSpot(view: PlayerView): { vertex: string; edge: string } {
   throw new Error('找不到合法摆位点');
 }
 
+describe('静态目录边界', () => {
+  it('允许目录内的文件，拒绝同名前缀兄弟目录和无效编码', () => {
+    const root = path.resolve('public');
+    expect(resolvePublicPath(root, '/')).toBe(path.join(root, 'index.html'));
+    expect(resolvePublicPath(root, '/assets/app.js')).toBe(path.join(root, 'assets', 'app.js'));
+    expect(resolvePublicPath(root, '/assets/..')).toBe(root);
+    expect(resolvePublicPath(root, '/../public-old/app.js')).toBeNull();
+    expect(resolvePublicPath(root, '/..%2Fpublic-old%2Fapp.js')).toBeNull();
+    expect(resolvePublicPath(root, '/%ZZ')).toBeNull();
+  });
+});
+
 describe('WebSocket 联机', () => {
+  it('CHAT 未入座被拒，入座后向双方广播，冷却和畸形请求只回复发送者', async () => {
+    const a = await TestClient.connect();
+    const b = await TestClient.connect();
+    const roomId = 'chat-ws';
+    try {
+      b.send({ t: 'CHAT', text: '求木' });
+      expect(await b.wait('REJECT')).toMatchObject({ reason: 'NOT_SEATED' });
+      a.send({ t: 'CREATE', roomId, name: '甲' });
+      await a.wait('WELCOME');
+      b.send({ t: 'JOIN', roomId, name: '乙' });
+      const { reconnectToken } = await b.wait('WELCOME');
+      a.send({ t: 'START' });
+      await b.wait('STATE');
+      b.ws.send(JSON.stringify({ type: 'CHAT', text: '  谁能换？  ' }));
+      b.send({ t: 'CHAT', text: '求木' });
+      const first = await a.wait('CHAT_MSG');
+      expect(first).toMatchObject({ type: 'CHAT_MSG', id: 1, seat: 1, name: '乙', text: '谁能换？', at: expect.any(Number) });
+      expect(await b.wait('CHAT_MSG')).toEqual(first);
+      expect(await b.wait('REJECT')).toMatchObject({ reason: 'CHAT_COOLDOWN' });
+      a.send({ t: 'CHAT', text: '   ' });
+      expect(await a.wait('REJECT')).toMatchObject({ reason: 'BAD_MESSAGE' });
+      a.send({ t: 'CHAT', text: '求矿' });
+      expect(await b.wait('CHAT_MSG')).toMatchObject({ id: 2, seat: 0, text: '求矿' });
+      const closed = new Promise<void>((resolve) => b.ws.once('close', () => resolve()));
+      b.close();
+      await closed;
+      const rejoined = await TestClient.connect();
+      try {
+        rejoined.send({ t: 'JOIN', roomId, name: '乙', reconnectToken });
+        expect((await rejoined.wait('WELCOME')).chat?.map((m) => m.text)).toEqual(['谁能换？', '求矿']);
+      } finally { rejoined.close(); }
+    } finally { a.close(); b.close(); }
+  });
+
   it('/health 可用', async () => {
     const res = await fetch(`${baseUrl}/health`);
     expect(res.status).toBe(200);
@@ -188,10 +235,10 @@ describe('WebSocket 联机', () => {
 
     a.send({ t: 'START' });
     await a.wait('STATE');
-    await b.wait('STATE');
+    const first = await b.wait('STATE');
 
     // 摆位阶段由 0 号位先放，1 号位抢着放
-    b.send({ t: 'COMMAND', cmd: { type: 'PLACE_SETTLEMENT', seat: 0, vertex: 'x', edge: 'y' } });
+    b.send({ t: 'COMMAND', cmd: { type: 'PLACE_SETTLEMENT', seat: 0, ...findSpot(first.view) } });
     const rejected = await b.wait('REJECT');
     expect(rejected.reason).toBe('NOT_YOUR_TURN');
 
@@ -207,11 +254,35 @@ describe('WebSocket 联机', () => {
   it('畸形消息不会打断连接', async () => {
     const c = await TestClient.connect();
     c.ws.send('这是一段垃圾数据');
-    const failed = await c.wait('JOIN_FAILED');
+    const failed = await c.wait('REJECT');
     expect(failed.reason).toBe('BAD_MESSAGE');
 
     c.send({ t: 'PING', id: 1 });
     expect((await c.wait('PONG')).id).toBe(1);
+    c.close();
+  });
+
+  it('入座后畸形命令和单条处理异常都只返回 REJECT，后续请求可用', async () => {
+    const c = await TestClient.connect();
+    c.send({ t: 'CREATE', roomId: 'isolation', name: '甲' });
+    await c.wait('WELCOME');
+    const room = app.registry.get('isolation')!;
+    for (const msg of [
+      { t: 'COMMAND', cmd: { type: 'DISCARD', seat: 0 } },
+      { t: 'COMMAND', cmd: { type: 'PLAY_PLENTY', seat: 0, resources: ['ore'] } },
+      { t: 'OFFER', to: 1, give: { wood: 1.1 }, get: {} },
+    ]) {
+      c.ws.send(JSON.stringify(msg));
+      expect(await c.wait('REJECT')).toEqual({ t: 'REJECT', reason: 'BAD_MESSAGE' });
+    }
+    const handler = vi.spyOn(room, 'command').mockImplementationOnce(() => { throw new Error('test'); });
+    try {
+      c.send({ t: 'COMMAND', cmd: { type: 'ROLL_DICE', seat: 0 } });
+      expect(await c.wait('REJECT')).toEqual({ t: 'REJECT', reason: 'BAD_MESSAGE' });
+      expect(handler).toHaveBeenCalledOnce();
+    } finally { handler.mockRestore(); }
+    c.send({ t: 'READY', ready: true });
+    expect((await c.wait('LOBBY_CONFIG')).lobby.ready[0]).toBe(true);
     c.close();
   });
 
@@ -279,6 +350,15 @@ describe('阶段 D 完整多人流程（真实 WS）', () => {
     expect(room).toBeDefined();
     room!.game!.players[0]!.resources.wood = 3;
     room!.game!.players[1]!.resources.wheat = 3;
+
+    const before = structuredClone(room!.game);
+    const seq = room!.version;
+    a.send({ t: 'COMMAND', rid: 'direct', cmd: {
+      type: 'TRADE_PLAYER', seat: 0, withPlayer: 1, give: { wood: 1 }, get: { wheat: 1 },
+    } });
+    expect(await a.wait('REJECT')).toMatchObject({ reason: 'OFFER_FORBIDDEN', rid: 'direct' });
+    expect(room!.game).toEqual(before);
+    expect(room!.version).toBe(seq);
 
     a.send({ t: 'OFFER', to: 1, give: { wood: 1 }, get: { wheat: 1 } });
     const created = await a.wait('OFFERS');

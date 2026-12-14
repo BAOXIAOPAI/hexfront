@@ -137,6 +137,8 @@ describe('LobbyView 渲染', () => {
     calls = [];
     return new LobbyView(sheet! as unknown as HTMLElement, overlay! as unknown as HTMLElement, {
       onReady: (r) => calls.push(['ready', r]),
+      onAddBot: (n) => calls.push(['add', n]),
+      onRemoveBot: (seat) => calls.push(['remove', seat]),
       // F2：人数与手选地图分成两个独立回调
       onPlayerCount: (p, ver) => calls.push(['players', [p, ver]]),
       onBoard: (b, ver) => calls.push(['board', [b, ver]]),
@@ -168,8 +170,34 @@ describe('LobbyView 渲染', () => {
     expect(html).toContain('地图预览');
     expect(html).toContain('abcdefgh');
     expect(html).toContain('选地 / 回合顺序');
-    expect(html).toContain('开始游戏');
+    expect(html).toContain('开始对局');
     expect(html).toContain('我准备好了');
+  });
+
+  it('单人可添加或补满 AI，满员时禁用，只有 AI 显示移除', () => {
+    const v = makeView();
+    const players = state().players.slice(0, 1);
+    v.setState(state({ players }));
+    const button = (act: string) => sheet!.querySelector(`[data-act="${act}"]`)!;
+    expect(button('add-bot').textContent).toContain('+ 添加 AI');
+    expect(button('fill-bots').textContent).toContain('一键补满 AI');
+    fire(button('add-bot'), 'click');
+    fire(button('fill-bots'), 'click');
+    expect(calls).toEqual([['add', undefined], ['add', 3]]);
+    const full = state();
+    full.players[2] = { seat: 2, name: 'AI-1', connected: true, ready: true, isBot: true };
+    v.setState(full);
+    expect(sheet!.querySelector('.lb-bot-tag')!.textContent).toBe('AI');
+    for (const act of ['add-bot', 'fill-bots']) {
+      expect(button(act).disabled).toBe(true);
+      fire(button(act), 'click');
+    }
+    expect(sheet!.querySelectorAll('[data-act="remove-bot"]')).toHaveLength(1);
+    fire(button('remove-bot'), 'click');
+    expect(calls.slice(2)).toEqual([['remove', 2]]);
+    v.setState({ ...full, seat: 1 });
+    expect(sheet!.querySelector('.lb-bot-tag')).not.toBeNull();
+    for (const act of ['add-bot', 'fill-bots', 'remove-bot']) expect(button(act)).toBeNull();
   });
 
   it('非房主看不到人数/地图配置与排序按钮，但能看到提示', () => {

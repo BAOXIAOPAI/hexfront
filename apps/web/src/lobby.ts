@@ -16,6 +16,8 @@ import type { BoardKind, LobbyConfig, LobbyPlayer, MapSnapshot, SetupTimer } fro
 
 export interface LobbyHandlers {
   onReady(ready: boolean): void;
+  onAddBot(count?: number): void;
+  onRemoveBot(seat: number): void;
   /** F2：人数与手选地图分成两个独立意图，绝不一起提交 */
   onPlayerCount(targetPlayers: number, configVersion: number): void;
   onBoard(board: BoardKind, configVersion: number): void;
@@ -370,6 +372,21 @@ export class LobbyView {
     const act = btn.dataset.act;
     const v = s.lobby.configVersion;
     switch (act) {
+      case 'add-bot':
+      case 'fill-bots': {
+        const remaining = s.lobby.targetPlayers - s.players.length;
+        if (s.lobby.hostSeat === s.seat && remaining > 0) {
+          this.handlers.onAddBot(act === 'fill-bots' ? remaining : undefined);
+        }
+        break;
+      }
+      case 'remove-bot': {
+        const target = Number(btn.dataset.seat);
+        if (s.lobby.hostSeat === s.seat && s.players.some((p) => p.seat === target && p.isBot)) {
+          this.handlers.onRemoveBot(target);
+        }
+        break;
+      }
       case 'ready':
         this.handlers.onReady(!(s.players.find((p) => p.seat === s.seat)?.ready ?? false));
         break;
@@ -401,6 +418,12 @@ export class LobbyView {
     if (!s) return;
     const { lobby, map, players, seat, roomId, timer } = s;
     const isHost = lobby.hostSeat === seat;
+    const full = players.length >= lobby.targetPlayers;
+    const reasons: Record<string, string> = {
+      INIT: '创建房间', ADD_BOT: '添加 AI', REMOVE_BOT: '移除 AI', REMATCH: '再来一局',
+      SET_PLAYER_COUNT: '修改人数', SET_BOARD: '切换棋盘', REROLL_MAP: '重抽地图',
+      SET_ORDER: '调整顺序', RANDOMIZE_ORDER: '随机顺序', HOST_TRANSFER: '房主移交',
+    };
     const me = players.find((p) => p.seat === seat);
     const names = players.map((p) => p.name);
     const crowded = lobby.board !== lobby.recommendedBoard;
@@ -415,8 +438,10 @@ export class LobbyView {
           <div class="lb-seat">
             <span class="lb-ava" style="--c:${hex}">${esc(mark)}</span>
             <span class="lb-who">${esc(p.name)}${i === seat ? '（你）' : ''}${i === lobby.hostSeat ? ' · 房主' : ''}</span>
-            <span class="lb-st ${p.connected ? 'on' : ''}">${p.connected ? '在线' : '离线'}</span>
+            ${p.isBot ? '<span class="lb-bot-tag">AI</span>'
+              : `<span class="lb-st ${p.connected ? 'on' : ''}">${p.connected ? '在线' : '离线'}</span>`}
             <span class="lb-rd ${p.ready ? 'yes' : ''}">${p.ready ? '已准备' : '未准备'}</span>
+            ${p.isBot && isHost ? `<button class="lb-remove" data-act="remove-bot" data-seat="${i}" aria-label="移除 ${esc(p.name)}">移除</button>` : ''}
           </div>`);
       } else {
         seats.push(`<div class="lb-seat open"><span class="lb-ava ghost">${mark}</span><span class="lb-who">空位 ${i + 1}</span></div>`);
@@ -460,8 +485,19 @@ export class LobbyView {
 
       <div class="lb-section-title">玩家席位</div>
       <div class="lb-seats">${seats.join('')}</div>
+      ${isHost ? `<div class="lb-bot-actions">
+        <button class="btn ghost lb-btn" data-act="add-bot" ${full ? 'disabled' : ''}>+ 添加 AI</button>
+        <button class="btn ghost lb-btn" data-act="fill-bots" ${full ? 'disabled' : ''}>一键补满 AI</button>
+      </div>` : ''}
+      <div class="lb-play-actions">
+      <button class="btn primary lb-ready" data-act="ready">${me?.ready ? '取消准备' : '我准备好了'}</button>
+      ${isHost ? `<button class="btn primary lb-start" data-act="start" ${lobby.canStart ? '' : 'disabled'}>开始对局</button>` : ''}
+      </div>
+      ${!lobby.canStart && lobby.startBlockReason
+        ? `<div class="hint">暂不能开始：${esc(startBlockText(lobby.startBlockReason))}</div>`
+        : '<div class="hint">满员 + 全员在线准备后，房主点击「开始对局」。</div>'}
 
-      <div class="lb-section-title">地图预览 <small>同一份快照 · 操作者 ${esc(names[lobby.changedBy] ?? '系统')} · ${esc(lobby.changeReason)}</small></div>
+      <div class="lb-section-title">地图预览 <small>同一份快照 · 操作者 ${esc(names[lobby.changedBy] ?? '系统')} · ${esc(reasons[lobby.changeReason] ?? lobby.changeReason)}</small></div>
       <div class="lb-map">
         <div class="lb-board-wrap">${boardSvg}</div>
         <div class="lb-legend">
@@ -499,11 +535,6 @@ export class LobbyView {
 
       ${timerHtml}
 
-      <button class="btn primary lb-ready" data-act="ready">${me?.ready ? '取消准备' : '我准备好了'}</button>
-      ${isHost ? `<button class="btn primary lb-start" data-act="start" ${lobby.canStart ? '' : 'disabled'}>开始游戏</button>` : ''}
-      ${!lobby.canStart && lobby.startBlockReason
-        ? `<div class="hint">暂不能开始：${esc(startBlockText(lobby.startBlockReason))}</div>`
-        : '<div class="hint">满员 + 全员在线准备后，房主点击「开始游戏」。</div>'}
       <div class="hint">7–8 人属本项目自定义玩法，拥挤程度以试玩观察为准，不宣称官方支持。</div>
     `;
     this.tick(Date.now());

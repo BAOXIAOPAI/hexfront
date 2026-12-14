@@ -275,7 +275,7 @@ function overlayMarkup(overlay: BoardOverlay, geo: Geometry): string {
     </g>`);
   }
 
-  // 建造点：奶油圆 + 黄环 + 「+」；选中后「✓」。命中层 28px。
+  // 建造点：奶油圆、黄环和「+」共用顶点中心，选中后放大。
   for (const vk of overlay.vertices) {
     const v = geo.vertices[vk];
     if (!v) continue;
@@ -283,7 +283,7 @@ function overlayMarkup(overlay: BoardOverlay, geo: Geometry): string {
     parts.push(`<g class="hit hit-vertex${picked ? ' picked' : ''}" data-vertex="${vk}">
       <circle cx="${v.x}" cy="${v.y}" r="${picked ? 17 : 13}" fill="${picked ? ACCENT : PAPER}" fill-opacity=".96" stroke="${INK_DEEP}" stroke-width="2.4"/>
       <circle class="hit-pulse" cx="${v.x}" cy="${v.y}" r="${picked ? 21 : 17}" fill="none" stroke="${ACCENT}" stroke-width="2" opacity=".8"/>
-      <path d="M-5,0 H5 M0,-5 V5" stroke="${INK_DEEP}" stroke-width="2.2" stroke-linecap="round"/>
+      <path transform="translate(${v.x},${v.y})" d="M-5,0 H5 M0,-5 V5" stroke="${INK_DEEP}" stroke-width="2.2" stroke-linecap="round"/>
     </g>`);
   }
 

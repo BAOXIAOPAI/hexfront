@@ -110,6 +110,48 @@ function lastPick(): { kind: string; purpose: string; done: (keys: string[]) => 
   return { kind: args[0], purpose: args[1], done: args[2] };
 }
 
+describe('终局与重赛', () => {
+  it('房主请求重赛后等待权威大厅，不打开帮助，断线不能提交', () => {
+    const { base } = boardState();
+    panels.setHostSeat(base.viewer);
+    panels.setView({ ...base, phase: 'ended', winner: 0 });
+    const button = doc.getElementById('end-back')!;
+    expect(button.textContent).toBe('再来一局（返回大厅）');
+    expect(doc.getElementById('end-wait')!.classList.contains('hidden')).toBe(true);
+    fire(button, 'click');
+    expect(calls.onRematch).toHaveBeenCalledTimes(1);
+    expect(panels.currentMode).toBeNull();
+    expect(doc.getElementById('end-screen')!.classList.contains('hidden')).toBe(false);
+    panels.setConnected(false);
+    expect(button.disabled).toBe(true);
+    fire(button, 'click');
+    expect(calls.onRematch).toHaveBeenCalledTimes(1);
+    panels.resetGame();
+    panels.setConnected(true);
+    expect(doc.getElementById('end-screen')!.classList.contains('hidden')).toBe(true);
+  });
+
+  it('非房主可查看终局棋盘并重新打开结算，回首页不会发重赛', () => {
+    const { base } = boardState();
+    panels.setHostSeat(1);
+    panels.setView({ ...base, phase: 'ended', winner: 1 });
+    expect(doc.getElementById('end-wait')!.textContent).toContain('等待房主开启再来一局');
+    expect(doc.getElementById('end-wait')!.classList.contains('hidden')).toBe(false);
+    fire(doc.getElementById('end-board')!, 'click');
+    panels.setOffers(snapshot());
+    expect(doc.getElementById('end-screen')!.classList.contains('hidden')).toBe(true);
+    const reopen = doc.getElementById('end-reopen')!;
+    expect(reopen.classList.contains('hidden')).toBe(false);
+    fire(reopen, 'click');
+    const button = doc.getElementById('end-back')!;
+    expect(button.textContent).toBe('回到首页 / 建新房');
+    fire(button, 'click');
+    expect(calls.onHome).toHaveBeenCalledTimes(1);
+    expect(calls.onRematch).toBeUndefined();
+    expect(panels.currentMode).toBeNull();
+  });
+});
+
 // ---------------------------------------------------------------- D-03
 
 describe('D-03 · 骑士 / 筑路选点的状态生命周期', () => {
@@ -231,7 +273,7 @@ describe('D-03 · 骑士 / 筑路选点的状态生命周期', () => {
     lastPick().done(['e1']);
     expect(extra().innerHTML).toContain('已选 1 条路');
     expect(click('[data-foot="roads"]', foot())).toBe(true);
-    expect(calls['onPlayRoadBuilding']).toHaveBeenCalledWith(['e1', undefined]);
+    expect(calls['onPlayRoadBuilding']!.mock.calls[0]![0]).toStrictEqual(['e1']);
 
     panels.close();
     panels.openFresh('roads');

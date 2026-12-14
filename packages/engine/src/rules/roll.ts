@@ -8,7 +8,7 @@
 
 import type { Board, GameState } from '../state.js';
 import { discardCount, handSize } from '../state.js';
-import type { ApplyResult, Command } from '../command.js';
+import { isDice, isResourceBag, type ApplyResult, type Command } from '../command.js';
 import type { GameEvent } from '../events.js';
 import { RESOURCES, type Resource, type ResourceCount } from '../types.js';
 import { canAfford } from './build.js';
@@ -26,8 +26,8 @@ export function rollDice(board: Board, state: GameState, cmd: RollCmd): ApplyRes
   if (cmd.seat !== state.current) return { ok: false, reason: 'NOT_YOUR_TURN' };
   if (state.hasRolled) return { ok: false, reason: 'ALREADY_ROLLED' };
 
-  const dice = cmd.dice ?? randomDice();
-  if (dice[0] < 1 || dice[0] > 6 || dice[1] < 1 || dice[1] > 6) {
+  const dice = cmd.dice === undefined ? randomDice() : cmd.dice;
+  if (!isDice(dice)) {
     return { ok: false, reason: 'BAD_DICE' };
   }
 
@@ -103,6 +103,7 @@ export function discardCards(board: Board, state: GameState, cmd: DiscardCmd): A
   const need = state.pendingDiscards[cmd.seat];
   if (need === undefined) return { ok: false, reason: 'NOTHING_TO_DISCARD' };
 
+  if (!isResourceBag(cmd.resources)) return { ok: false, reason: 'INVALID_TARGET' };
   let given = 0;
   for (const r of RESOURCES) given += cmd.resources[r] ?? 0;
 

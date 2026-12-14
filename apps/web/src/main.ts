@@ -11,6 +11,7 @@ import type {
 } from '@hexfront/protocol';
 import { GameClient, wsUrlFor } from './net.js';
 import { Ui } from './ui.js';
+import { SoundPlayer, soundCues } from './sound.js';
 import { LobbyView, type LobbyState } from './lobby.js';
 import { copyText, inviteUrl, isValidRoomId, normalizeRoomId, randomRoomId } from './invite.js';
 
@@ -56,6 +57,8 @@ const lobbyView = new LobbyView(
   document.getElementById('sheet')!,
   document.getElementById('overlay')!,
   {
+    onAddBot: (count) => { if (canSubmit()) client?.addBot(count); },
+    onRemoveBot: (seat) => { if (canSubmit()) client?.removeBot(seat); },
     onReady: (ready) => { if (canSubmit()) client?.ready(ready); },
     // F2：人数与手选地图是两条独立消息，绝不一起提交（避免把当前盘误记为手动选择）
     onPlayerCount: (players, version) => { if (canSubmit()) client?.setPlayerCount(players, version); },
@@ -87,7 +90,32 @@ function normalizeRoom(raw: string | null): string {
   return /^[a-z0-9_-]{1,24}$/.test(id) ? id : 'main';
 }
 
+const sound = new SoundPlayer();
+const soundButton = document.getElementById('btn-sound')!;
+function paintSound(): void {
+  soundButton.textContent = sound.muted ? '🔇' : '🔊';
+  soundButton.setAttribute('aria-pressed', String(sound.muted));
+  soundButton.title = sound.muted ? '开启音效' : '关闭音效';
+}
+paintSound();
+soundButton.addEventListener('click', () => {
+  if (!sound.toggle()) sound.unlock();
+  paintSound();
+});
+for (const event of ['pointerdown', 'keydown']) {
+  document.addEventListener(event, () => sound.unlock(), true);
+}
+
 const ui = new Ui({
+  onChat: (text) => { if (view && canSubmit()) client?.chat(text); },
+  onRematch: () => { if (canSubmit()) client?.rematch(); },
+  onHome: () => {
+    client?.close();
+    // 去掉 room、name 等自动入座参数，保留平台连接参数。
+    const home = new URL(location.pathname, location.origin);
+    if (sharecode) home.searchParams.set('sharecode', sharecode);
+    location.replace(home.href);
+  },
   onRoll: () => send({ type: 'ROLL_DICE', seat: mySeat }),
   onEndTurn: () => send({ type: 'END_TURN', seat: mySeat }),
   onPlace: (vertex, edge) => send({ type: 'PLACE_SETTLEMENT', seat: mySeat, vertex, edge }),
@@ -188,8 +216,9 @@ function send(cmd: Command): void {
 }
 
 function remember(): void {
-  // 刷新页面后仍能回到原座位：身份写在 URL 上
+  // URL 只记房间和昵称，重连凭证由 GameClient 在本地单独保存
   const next = new URLSearchParams(location.search);
+  next.delete('reconnectToken');
   next.set('name', myName);
   next.set('room', roomId);
   history.replaceState(null, '', `${location.pathname}?${next.toString()}`);
@@ -199,6 +228,8 @@ function connect(): void {
   client?.close();
   view = null;
   lastSeq = 0;
+  let offerVersion = -1;
+  ui.chat.reset();
   ui.setRoom(roomId);
 
   client = new GameClient(
@@ -215,7 +246,11 @@ function connect(): void {
         ui.flashReject('连接中断，正在核对刚才的操作结果；不会自动重发');
       }
     },
-    onFatal: (reason) => ui.showFatal(fatalText(reason)),
+    onFatal: (reason) => {
+      view = null;
+      ui.resetGame();
+      ui.showFatal(fatalText(reason));
+    },
     onDrop: () => ui.flashReject('连接未就绪，操作没有发送；请等待恢复后重新操作'),
     onReconcile: (phase, detail) => {
       ui.setReconciling(phase, detail);
@@ -236,17 +271,21 @@ function connect(): void {
           mapSnapshot = msg.map;
           setupTimer = msg.timer;
           roomSettingsV3 = msg.settings;
+          if (view && (!msg.view || (view.phase === 'ended' && msg.view.phase !== 'ended'))) ui.resetGame();
+          view = msg.view;
+          ui.setHostSeat(msg.hostSeat ?? msg.lobby?.hostSeat ?? -1);
           ui.setRoom(msg.roomId);
           // 恢复快照：只恢复未过期的报价，冷却以服务端时间为准
+          offerVersion = msg.snapshot.version;
           ui.setOffers(msg.snapshot, mySeat);
+          ui.chat.restore(msg.chat ?? [], mySeat);
           ui.setSettings(roomSettingsV3, !!msg.view);
           ui.setSynced(true);
           // F1：创建链路已完成，人数只随 CREATE 带过一次；重连一律 JOIN（net.markJoined 已降级 intent）
           pendingCreatePlayers = undefined;
           joinIntent = 'join';
           ui.setSetupTimer(setupTimer);
-          if (msg.view) {
-            view = msg.view;
+          if (view) {
             lobbyView.hide();
             ui.hideOverlay();
             ui.render(view, []);
@@ -259,19 +298,26 @@ function connect(): void {
           return;
         }
         case 'LOBBY': {
+          if (msg.stateSeq !== undefined && msg.stateSeq < lastSeq) return;
+          lastSeq = msg.stateSeq ?? lastSeq;
+          if (view) ui.resetGame();
+          view = null;
+          setupTimer = null;
+          mySeat = msg.seat ?? mySeat;
           capacity = msg.capacity;
           lobbyPlayers = msg.players;
           lobbyConfig = msg.lobby;
           mapSnapshot = msg.map;
-          if (!view) {
-            paintLobby();
-            ui.say(`等待开局 · ${lobbyPlayers.length}/${capacity} 人`);
-          }
+          ui.setHostSeat(lobbyConfig.hostSeat);
+          paintLobby();
+          ui.say(`等待开局 · ${lobbyPlayers.length}/${capacity} 人`);
           return;
         }
         case 'LOBBY_CONFIG': {
           lobbyConfig = msg.lobby;
           mapSnapshot = msg.map;
+          ui.setHostSeat(lobbyConfig.hostSeat);
+          lobbyPlayers = lobbyPlayers.map((p) => ({ ...p, ready: msg.lobby.ready[p.seat] ?? p.ready }));
           if (!view) paintLobby();
           return;
         }
@@ -294,6 +340,11 @@ function connect(): void {
         case 'STATE': {
           // 状态版本：乱序到达的旧广播不能覆盖已经画出来的新状态
           if (msg.seq < lastSeq) return;
+          if (msg.seq > lastSeq && !client?.isReconciling) {
+            const before = view?.phase === 'setup' ? view.setup?.seat : null;
+            const after = msg.view.phase === 'setup' ? msg.view.setup?.seat : null;
+            for (const cue of soundCues(msg.events, mySeat, after, before)) sound.play(cue);
+          }
           lastSeq = msg.seq;
           view = msg.view;
           setupTimer = msg.timer;
@@ -319,7 +370,16 @@ function connect(): void {
           ui.flashReject(rejectText(msg.reason, msg.detail));
           return;
         }
+        case 'CHAT_MSG':
+          ui.chat.receive(msg, mySeat);
+          return;
         case 'OFFERS': {
+          if (msg.snapshot.version <= offerVersion) return;
+          offerVersion = msg.snapshot.version;
+          if (view && !client?.isReconciling && (msg.reason === 'CREATED' || msg.reason === 'REPLACED')
+              && msg.snapshot.offers.some((o) => o.id === msg.offerId && o.to === mySeat)) {
+            sound.play('offer');
+          }
           ui.setOffers(msg.snapshot, mySeat);
           const count = msg.snapshot.offers.length;
           if (count === 0) {
@@ -376,6 +436,7 @@ function rejectText(reason: string, detail?: string): string {
     OFFER_EXPIRED: '报价已过期，请返回列表',
     OFFER_NOT_FOUND: '报价不存在或已被处理',
     OFFER_NOT_FOR_YOU: '这条报价不是给你的',
+    CHAT_COOLDOWN: '聊天每秒可发一条',
     OFFER_COOLDOWN: '发送太频繁，请稍等再发',
     OFFER_FORBIDDEN: '现在不能向这位玩家报价',
     OFFER_REPLACED: '报价已被发起人的新报价替换',
@@ -386,7 +447,12 @@ function rejectText(reason: string, detail?: string): string {
     GAME_NOT_STARTED: '还没开局',
     NOT_SEATED: '你不在座位上',
     UNKNOWN_COMMAND: '无法识别的操作',
-    NOT_HOST: '只有房主能修改房间设置、排序或开始游戏',
+    BAD_MESSAGE: '操作格式有误，请重新操作',
+    NOT_HOST: '只有房主能执行此操作',
+    ROOM_FULL: '房间已满，无法添加 AI',
+    NOT_BOT: '只能移除 AI 座位',
+    GAME_NOT_ENDED: '本局尚未结束，无法重赛',
+    GAME_ALREADY_STARTED: '对局已开始，不能修改席位',
     NOT_ALL_READY: '还有玩家没准备',
     NOT_ENOUGH_PLAYERS: '人数未达到房间设定的人数',
     PLAYERS_OFFLINE: '有玩家离线，不能开始',
@@ -404,6 +470,7 @@ function fatalText(reason: string): string {
     ROOM_FULL: '房间满了（人数由房主开局前设定）',
     IN_PROGRESS: '这局已经开始了，中途不能加人',
     SEAT_TAKEN: '这个名字已经有人在用',
+    NAME_TAKEN: '这个名字已保留，请用原浏览器重连，或换个名字加入',
     ROOM_LIMIT: '服务器房间数已达上限',
     BAD_MESSAGE: '消息格式不对，可能是版本不一致',
     PROTOCOL_MISMATCH: '客户端与服务端协议版本不一致，请刷新页面',

@@ -53,13 +53,14 @@ export function computeLongestRoad(board: Board, state: GameState, player: numbe
 
   const walk = (vk: string, used: Set<string>, count: number): void => {
     if (count > best) best = count;
+    // 可以从对手建筑起步或在此收尾，但抵达后不能借此顶点继续走。
+    if (count > 0 && blocked(vk)) return;
     const list = adj.get(vk);
     if (!list) return;
     for (const ek of list) {
       if (used.has(ek)) continue;
       const e = geo.edges[ek]!;
       const next = e.a === vk ? e.b : e.a;
-      if (blocked(next)) continue;
       used.add(ek);
       walk(next, used, count + 1);
       used.delete(ek);
@@ -67,7 +68,6 @@ export function computeLongestRoad(board: Board, state: GameState, player: numbe
   };
 
   for (const start of adj.keys()) {
-    if (blocked(start)) continue;
     walk(start, new Set<string>(), 0);
   }
 
@@ -136,8 +136,7 @@ export function recomputeLargestArmy(state: GameState): void {
   }
 }
 
-/** 某玩家当前分数 */
-export function scoreOf(state: GameState, player: number): number {
+function publicScoreOf(state: GameState, player: number): number {
   let total = 0;
 
   for (const b of Object.values(state.buildings)) {
@@ -148,18 +147,22 @@ export function scoreOf(state: GameState, player: number): number {
   if (state.longestRoad?.player === player) total += 2;
   if (state.largestArmy?.player === player) total += 2;
 
-  const p = state.players[player];
-  if (p) {
-    for (const entry of p.devCards) {
-      if (entry.card === 'victory') total += 1;
-    }
-  }
-
   return total;
 }
 
-export function allScores(state: GameState): number[] {
-  return state.players.map((p) => scoreOf(state, p.index));
+/** 真实总分，供本人、终局和胜负判定使用。 */
+export function scoreOf(state: GameState, player: number): number {
+  let total = publicScoreOf(state, player);
+  for (const entry of state.players[player]?.devCards ?? []) {
+    if (entry.card === 'victory') total += 1;
+  }
+  return total;
+}
+
+/** 未指定观察者时仅返回公开分，防止把隐藏胜利点带入公共视图。 */
+export function allScores(state: GameState, viewer?: number): number[] {
+  return state.players.map(({ index }) => state.phase === 'ended' || index === viewer
+    ? scoreOf(state, index) : publicScoreOf(state, index));
 }
 
 /** 若有人达到 10 分，返回其座位号；否则 null */

@@ -12,6 +12,7 @@ import type { ReconcilePhase } from './net.js';
 import { RESOURCE_LABEL } from './build.js';
 import { geometryForTileKeys } from './geometry.js';
 import { stealCandidates } from './robber.js';
+import { actingSeat, setupInfo, setupStepLabel } from './placement.js';
 
 export type PanelName =
   | 'build' | 'trade' | 'offers' | 'dev' | 'bank' | 'port'
@@ -43,6 +44,8 @@ export interface PanelCallbacks {
   onOfferReject(offerId: string): void;
   onOfferCancel(offerId: string): void;
   onEndTurn(): void;
+  onRematch(): void;
+  onHome(): void;
   /** 返回前台后请求核对状态（不自动重放离线期间的操作） */
   onResume(): void;
   /** 需要在棋盘上选点：由 Ui 切换候选并调用 done */
@@ -174,6 +177,9 @@ export class Panels {
   private readonly toastEl = byId('toast');
   private readonly railActions = byId('rail-actions');
   private readonly endScreen = byId('end-screen');
+  private readonly reopenEnd = byId('end-reopen');
+  private hostSeat = -1;
+  private viewingBoard = false;
   private readonly portraitGate = byId('portrait-gate');
   private readonly blockedReason = byId('blocked-reason');
   private readonly offerBar = byId('offer');
@@ -261,13 +267,24 @@ export class Panels {
     byId('landscape-exit').addEventListener('click', () => this.dismissPortrait());
     byId('landscape-resume').addEventListener('click', () => this.resumeLandscape());
     byId('landscape-hint-close').addEventListener('click', () => this.dismissHint());
-    // C7：可选 44px 方向入口 + 旧按钮，都只是「手动重试一次」，不消费游戏点击
-    byId('btn-orientation').addEventListener('click', () => this.requestLandscape());
     byId('end-back').addEventListener('click', () => {
-      // E6 / A-7：回到房间时退出自转回 S0 竖屏，避免回房输入侧躺
-      this.setInGame(false);
-      this.endScreen.classList.add('hidden');
-      this.open('help');
+      if (this.view?.phase !== 'ended') return;
+      if (this.view.viewer === this.hostSeat) {
+        if (this.connected) this.cb.onRematch(); // 等权威大厅快照，失败仍可重试
+      } else {
+        this.resetGame();
+        this.cb.onHome();
+      }
+    });
+    byId('end-board').addEventListener('click', () => {
+      if (this.view?.phase !== 'ended') return;
+      this.viewingBoard = true;
+      this.renderEnd(this.view);
+    });
+    this.reopenEnd.addEventListener('click', () => {
+      if (this.view?.phase !== 'ended') return;
+      this.viewingBoard = false;
+      this.renderEnd(this.view);
     });
     byId('btn-motion').addEventListener('click', (ev) => {
       const btn = ev.currentTarget as HTMLElement;
@@ -324,7 +341,35 @@ export class Panels {
 
   // ------------------------------------------------------------------ 状态入口
 
+  setHostSeat(seat: number): void {
+    this.hostSeat = seat;
+    if (this.view?.phase === 'ended') this.renderEnd(this.view);
+  }
+
+  resetGame(): void {
+    this.view = null;
+    this.snapshot = null;
+    this.viewingBoard = false;
+    this.endScreen.classList.add('hidden');
+    this.reopenEnd.classList.add('hidden');
+    this.close();
+    this.hideConfirm();
+    this.clearPendingSend();
+    this.draft = { target: -1, give: {}, get: {} };
+    this.offerStep = 1;
+    this.portEdge = '';
+    this.portGive = {};
+    this.knightTile = null;
+    this.pickEdges = [];
+    this.knightStep = this.roadsStep = 1;
+    this.setInGame(false);
+  }
+
   setView(view: PlayerView): void {
+    if (view.phase === 'ended' && this.view?.phase !== 'ended') {
+      this.close();
+      this.hideConfirm();
+    }
     this.view = view;
     // 权威更新不重置旋转状态；只按最新方向/阶段重算一次（幂等，不改 inGame）
     this.updateLandscape();
@@ -754,6 +799,7 @@ export class Panels {
    * 开始一次新操作请用 openFresh()（唯一初始化入口）。
    */
   open(name: Exclude<PanelName, null>): void {
+    if (name === 'trade') name = 'offers';  // 旧入口也统一进入两步报价
     if (this.mode === null) this.focusReturn = document.activeElement as HTMLElement | null;
     this.mode = name;
     byId('build').classList.add('hidden');
@@ -765,9 +811,6 @@ export class Panels {
     if (name === 'build') {
       byId('build').classList.remove('hidden');
       this.drawerTitle.textContent = '建造';
-    } else if (name === 'trade') {
-      byId('trade').classList.remove('hidden');
-      this.drawerTitle.textContent = '交易报价';
     } else {
       this.drawerTitle.textContent = PANEL_TITLE[name];
       this.renderPanel(name);
@@ -863,17 +906,19 @@ export class Panels {
     const task = document.getElementById('rail-task');
     if (!task) return;
     const v = this.view;
+    const setup = v && setupInfo(v);
+    const actor = v ? actingSeat(v) : -1;
+    const mine = v && actor === v.viewer;
     const seal = urgent ? (label.includes('弃') ? '弃' : label.includes('强盗') ? '盗' : '!')
-      : !v ? '·' : (v.current === v.viewer ? (v.players[v.viewer]?.name ?? '我').slice(0, 1) : '等');
-    const eyebrow = v
-      ? `${label} · 第 ${v.turn} 回合`
-      : label;
+      : !v ? '·' : (mine ? (v.players[actor]?.name ?? '我').slice(0, 1) : '等');
+    const eyebrow = setup ? `${label} · 摆位第 ${setup.round} 轮` : v ? `${label} · 第 ${v.turn} 回合` : label;
     const risk = v && v.me.handSize >= 8
       ? `<span class="risk-chip">手牌 ${v.me.handSize} 张 · 掷 7 要弃 ${Math.ceil(v.me.handSize / 2)} 张</span>`
       : '';
-    const foot = v
-      ? `${v.phase === 'ended' ? '对局结束' : v.current === v.viewer ? '你的回合' : `等待 ${esc(v.players[v.current]?.name ?? '对手')}`} · ${v.hasRolled ? '已掷骰' : '尚未掷骰'}`
-      : '连接中';
+    const who = mine ? '你的回合' : `等待 ${esc(v?.players[actor]?.name ?? '对手')}`;
+    const foot = !v ? '连接中' : v.phase === 'ended' ? '对局结束'
+      : setup ? `${who} · 摆位 ${setupStepLabel(setup)}`
+      : `${who} · ${v.hasRolled ? '已掷骰' : '尚未掷骰'}`;
     task.innerHTML = `
       <div class="task-card${urgent ? ' urgent' : ''}">
         <div class="task-top"></div>
@@ -926,11 +971,16 @@ export class Panels {
         '强盗', true,
       );
     }
-    if (v.phase === 'setup') return this.say('开局摆位：先选村庄，再选相邻道路，整组确认', '摆位', true);
+    if (v.phase === 'setup') {
+      const actor = actingSeat(v);
+      return actor === v.viewer
+        ? this.say('先选村庄，再选相邻道路，整组确认', '摆位', true)
+        : this.say(`等待 ${v.players[actor]?.name ?? '对手'} 摆位`, '等待');
+    }
     if (v.current === v.viewer) {
       return this.say(v.hasRolled ? '轮到你 · 可建造、交易或结束回合' : '轮到你 · 可先交易或建造，再掷骰', '轮到你', false);
     }
-    return this.say(`等待 ${esc(v.players[v.current]?.name ?? '对手')} 行动 · 仍可向当前玩家报价`, '等待', false);
+    return this.say(`等待 ${v.players[v.current]?.name ?? '对手'} 行动 · 仍可向当前玩家报价`, '等待', false);
   }
 
   private renderRailActions(v: PlayerView): void {
@@ -976,7 +1026,15 @@ export class Panels {
   }
 
   private renderEnd(v: PlayerView): void {
-    if (v.phase !== 'ended') { this.endScreen.classList.add('hidden'); return; }
+    if (v.phase !== 'ended') this.viewingBoard = false;
+    this.reopenEnd.classList.toggle('hidden', !this.viewingBoard);
+    this.endScreen.classList.toggle('hidden', v.phase !== 'ended' || this.viewingBoard);
+    if (v.phase !== 'ended' || this.viewingBoard) return;
+    const host = v.viewer === this.hostSeat;
+    const action = byId<HTMLButtonElement>('end-back');
+    action.textContent = host ? '再来一局（返回大厅）' : '回到首页 / 建新房';
+    action.disabled = host && !this.connected;
+    byId('end-wait').classList.toggle('hidden', host);
     const winnerSeat = v.winner;
     const winner = winnerSeat === null ? null : v.players[winnerSeat];
     const winnerScore = winnerSeat === null ? 0 : (v.scores[winnerSeat] ?? 0);
@@ -984,7 +1042,6 @@ export class Panels {
     setText('end-winner', winner ? `${winner.name} 获胜（${winnerScore} 分）` : '本局结束');
     byId('end-scores').innerHTML = v.players.map((p, i) =>
       `<div>${esc(p.name)} · ${v.scores[i] ?? 0} 分 · 手牌 ${p.handSize} 张</div>`).join('');
-    this.endScreen.classList.remove('hidden');
   }
 
   private renderPortrait(v: PlayerView): void {
@@ -992,7 +1049,7 @@ export class Panels {
     this.renderLandscapeStatus(v);
     byId('portrait-status').innerHTML = `
       <div>连接：${this.connected ? '已同步' : '未同步'} · 房间已加入</div>
-      <div>当前回合：${esc(v.players[v.current]?.name ?? '—')}</div>
+      <div>当前回合：${esc(v.players[actingSeat(v)]?.name ?? '—')}</div>
       <div>我的手牌：${v.me.handSize} 张 · 分数 ${v.me.score}</div>
       <div>待处理：${v.pendingRobber ? '强盗待移动' : v.pendingDiscards.length ? '需要弃牌' : (this.snapshot?.offers.length ?? 0) + ' 条报价'}</div>`;
   }
@@ -1003,7 +1060,7 @@ export class Panels {
     const pending = v.pendingRobber ? '强盗待移动'
       : v.pendingDiscards.length ? '需要弃牌'
       : `${offers} 条报价`;
-    const current = v.players[v.current]?.name ?? '—';
+    const current = v.players[actingSeat(v)]?.name ?? '—';
     // 降级说明可能临时占用这一行；下一次权威重绘就恢复连接/回合/待办摘要
     setText('landscape-hint-status',
       `横屏棋盘已铺好 · 连接${this.connected ? '已同步' : '未同步'} · 轮到 ${current} · 待处理 ${pending}`);
@@ -1109,9 +1166,6 @@ export class Panels {
     if (!btn || (btn as HTMLButtonElement).disabled) return;
     const act = btn.dataset.act!;
     const val = btn.dataset.val;
-    // ULS：正立层与帮助面板共用的恢复/出口入口（C5）。方向不做第二个入口（C1）。
-    if (act === 'landscape-exit') { this.dismissPortrait(); return; }
-    if (act === 'landscape-resume') { this.resumeLandscape(); return; }
     if (act === 'accept' || act === 'reject' || act === 'cancel') {
       const id = btn.dataset.id;
       if (!id) return;
@@ -1268,7 +1322,8 @@ export class Panels {
     if (act === 'plenty') { this.close(); this.cb.onPlayPlenty(this.plenty[0], this.plenty[1]); return; }
     if (act === 'roads') {
       if (this.pickEdges.length === 0) return this.toast('先选至少一条路');
-      const edges: [string, string?] = [this.pickEdges[0]!, this.pickEdges[1]];
+      const [first, second] = this.pickEdges;
+      const edges: [string, string?] = second === undefined ? [first!] : [first!, second];
       this.roadsStep = 1;
       this.pickEdges = [];
       this.close();
@@ -1524,19 +1579,15 @@ export class Panels {
 
   private renderHelp(): void {
     this.extra.innerHTML = `<div class="d-panel d-help">
-      <div class="d-help"><b>棋盘操作</b>单指拖动平移、双指缩放；右上 + / − / ⌂ 也能缩放与回到全局。拖动超过 8 CSS px 视为拖动，抬手不会触发建造。</div>
+      <div class="d-help"><b>房间与开局</b>桌面版支持 4–8 人。房主可添加 AI 补位、调整地图和顺序。全员准备后由房主开始。</div>
+      <div class="d-help"><b>棋盘操作</b>鼠标拖动平移，滚轮缩放。右上角的 + / − 可调整大小，⌂ 回到全局。</div>
       <div class="d-help"><b>点选与确认</b>点击附近合法候选会先显示操作名与成本，按「确认」才提交；「取消」只撤销本地选择。两个候选太近时会让你明确选一个。</div>
       <div class="d-help"><b>成本</b>道路 木1 砖1；村庄 木1 砖1 羊1 麦1；城市 麦2 矿3；发展卡 羊1 麦1 矿1。</div>
       <div class="d-help"><b>掷 7</b>手牌 8 张起弃一半、向上取整，自己选牌；全员弃完后恢复交易与建造，强盗未移动前不能结束回合或使用发展卡。</div>
-      <div class="d-help"><b>报价</b>每条 10 秒、发送冷却 3 秒、每人最多 1 条；可任选处理，按 ID 成交。倒计时以服务端时间为准，后台过期是预期行为。</div>
-      <div class="d-help"><b>断线</b>离线时禁用会改变对局的操作，仍可看盘与查看帮助；回到前台会重新核对状态，不会自动重放离线期间的点击。</div>
-      <div class="d-help"><b>横屏显示</b>竖屏开局后，网页会把整个画面自转铺成横屏，请把手机${TURN_WORD}横过来正着看；系统方向被锁死也能用，不依赖任何浏览器设置，也不会退出房间或丢失待确认的选择。转反了就把手机转回来，按箭头方向再来一次。</div>
-      <div class="d-help"><b>仍按竖屏查看</b>点正立状态条上的「仍按竖屏查看」即可退出，本次会话不再自动铺成横屏；想恢复点「重新铺成横屏」。如果横过来后画面还是不对，可以检查手机的旋转锁定是否开着（仅在帮助里的补充句，不主动弹）。</div>
-      <div class="d-row">
-        <button class="d-chip" data-act="landscape-exit">仍按竖屏查看</button>
-        <button class="d-chip" data-act="landscape-resume">重新铺成横屏</button>
-      </div>
-      <div class="d-help"><b>触屏</b>这里替代桌面 hover 提示；减少动态效果时仍保留静态高亮与文字。</div>
+      <div class="d-help"><b>两步交易</b>选好对方，先填「我想收到」，再填「我愿给出」，核对后发送。每人最多挂一条报价，有效期 10 秒，发送间隔 3 秒。</div>
+      <div class="d-help"><b>银行与自有港口</b>仅在自己的回合兑换。银行 4:1 需四张同类资源。港口端点要有自己的村庄或城市，通用港任意三张换一张，专用港对应资源两张换一张。</div>
+      <div class="d-help"><b>聊天与音效</b>在右栏展开牌桌聊天，按回车发送，或点短语直接喊话。全桌可见，每秒一条。顶栏扬声器可切换静音。</div>
+      <div class="d-help"><b>断线与重赛</b>用原浏览器重连，离线操作不会自动重发。结算后房主点「再来一局」返回大厅，聊天清空，大家重新准备。</div>
     </div>`;
     this.foot(`<button class="btn primary" data-foot="close">知道了</button>`);
   }

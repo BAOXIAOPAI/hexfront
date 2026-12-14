@@ -6,7 +6,7 @@
  * 表现是「点了被 REJECT」，不会出现「非法建造成功」。
  */
 
-import { COSTS, type Geometry, type PlayerView, type Resource, type ResourceCount } from '@hexfront/engine';
+import { COSTS, roadConnected, type Geometry, type PlayerView, type Resource, type ResourceCount } from '@hexfront/engine';
 
 export type BuildMode = 'road' | 'settlement' | 'city';
 
@@ -65,17 +65,8 @@ export function candidatesFor(view: PlayerView, geo: Geometry, mode: BuildMode):
   const me = view.viewer;
 
   if (mode === 'road') {
-    const edges = geo.edgeKeys.filter((ek) => {
-      if (view.roads[ek] !== undefined) return false;
-      const edge = geo.edges[ek];
-      if (!edge) return false;
-      return [edge.a, edge.b].some((vk) => {
-        const building = view.buildings[vk];
-        if (building && building.owner === me) return true;
-        const vertex = geo.vertices[vk];
-        return vertex ? vertex.edges.some((x) => x !== ek && view.roads[x] === me) : false;
-      });
-    });
+    const edges = geo.edgeKeys.filter((ek) =>
+      view.roads[ek] === undefined && roadConnected({ geo }, view, ek, me));
     return { vertices: [], edges };
   }
 

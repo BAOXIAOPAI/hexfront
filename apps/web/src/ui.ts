@@ -38,7 +38,8 @@ import {
 } from './build.js';
 import { geometryForTileKeys } from './geometry.js';
 import type { ConnState, ReconcilePhase } from './net.js';
-import { candidateEdges, candidateVertices, setupInfo, setupSeats } from './placement.js';
+import { actingSeat, candidateEdges, candidateVertices, setupInfo, setupSeats, setupStepLabel } from './placement.js';
+import { ChatPanel } from './chat.js';
 import { robberTiles, stealCandidates } from './robber.js';
 import { pointFromKey, renderBoard, roadEndpoints, type BoardOverlay, type SceneHandle } from './scene.js';
 import { isLight, PLAYER_HEX, TERRAIN_COLOR, TERRAIN_DEEP, TERRAIN_LIGHT, TERRAIN_NAME, TERRAIN_SHORT } from './theme.js';
@@ -63,6 +64,7 @@ function setText(node: HTMLElement, text: string): void {
 }
 
 export interface UiCallbacks extends PanelCallbacks {
+  onChat(text: string): void;
   onRoll(): void;
   onEndTurn(): void;
   onStart(): void;
@@ -121,7 +123,6 @@ export class Ui {
   private readonly sheet = byId('sheet');
   private readonly discardPanel = byId('discard');
   private readonly buildPanel = byId('build');
-  private readonly tradePanel = byId('trade');
   private readonly offerBar = byId('offer');
   private readonly btnSettings = byId<HTMLButtonElement>('btn-settings');
   private readonly settingsPanel = byId('settings');
@@ -132,6 +133,7 @@ export class Ui {
 
   /** 阶段 D：新增面板层与棋盘相机，构造函数里创建（不能依赖参数属性的初始化顺序） */
   private readonly panels: Panels;
+  readonly chat: ChatPanel;
   private readonly camera: BoardCamera;
   private readonly boardStage = byId('board-stage');
   /** 面板发起的棋盘选点请求（骑士选地块 / 筑路选 1–2 条边） */
@@ -173,17 +175,8 @@ export class Ui {
   private interaction: 'auto' | 'build' | 'robber' = 'auto';
   /** 建造菜单是否展开（与 buildMode 互斥：选完就收起） */
   private buildMenuOpen = false;
-  /** 交易面板是否展开 */
-  private tradeOpen = false;
-  /** 交易对象座位；-1 表示还没选 */
-  private tradeTarget = -1;
-  private givePick: Pick = emptyPick();
-  private getPick: Pick = emptyPick();
-  /** 当前挂在桌面上的报价（服务端广播，人人可见） */
-  /** 完整报价列表（阶段 C 协议适配；阶段 D 会替换成列表 UI） */
+  /** 报价横幅与抽屉共用服务端快照。 */
   private offers: OfferView[] = [];
-  /** 当前展示的那一条，按钮始终按它的 id 提交 */
-  private offer: OfferView | null = null;
   /** 入场动画只放一次：后续每次 STATE 重绘都再播一遍的话，棋盘会一直闪 */
   private animated = { board: false, hand: false };
 
@@ -219,6 +212,7 @@ export class Ui {
     initTooltips();
     installShelfBridge();   // 桌面纸雕底栏的可见按钮 → 既有逻辑按钮（规则入口不重复实现）
     this.panels = new Panels(this.cb, () => this.relayout());
+    this.chat = new ChatPanel(byId('chat'), (text) => this.cb.onChat(text), (error) => this.flashReject(error));
     this.camera = new BoardCamera(
       this.boardStage, this.board,
       (x, y) => this.handleBoardTap(x, y),
@@ -315,10 +309,12 @@ export class Ui {
   /** 拿到完整视图后才算「已同步可操作」；由 main.ts 在 WELCOME/STATE 后调用 */
   setSynced(ok: boolean): void {
     this.panels.setConnected(ok);
+    this.chat.setConnected(ok);
   }
 
   /** D-06：回前台核对期间的清晰连接状态 */
   setReconciling(phase: ReconcilePhase, detail?: string): void {
+    this.chat.setConnected(phase === 'synced');
     this.panels.setReconciling(phase, detail);
   }
 
@@ -469,16 +465,42 @@ export class Ui {
         seats.push(`<div class="seat open"><span class="who">空位 ${i + 1}</span></div>`);
       }
     }
-    const canStart = opts.players.length >= 2;
+    const canStart = opts.capacity >= 4 && opts.capacity <= 8 && opts.players.length === opts.capacity
+      && opts.players.every((p) => p.connected && p.ready);
 
     this.sheet.innerHTML = `
       <h1>房间 ${escapeHtml(opts.roomId.toUpperCase())}</h1>
-      <p class="sub">${opts.players.length} / ${opts.capacity} 人在座。人齐会自动开局，也可以现在就开始。</p>
+      <p class="sub">${opts.players.length} / ${opts.capacity} 人在座。支持 4–8 人，满员且全员准备后由房主开始。</p>
       <div class="seatlist">${seats.join('')}</div>
       <button class="btn primary" id="btn-start" ${canStart ? '' : 'disabled'}>开始游戏</button>
-      <div class="hint">${canStart ? '开局后按座位顺序摆位：先正序，再倒序。' : '至少需要 2 人。等朋友进来，或把地址发给他。'}</div>
+      <div class="hint">${canStart ? '开局后按大厅顺序摆位，先正序，再倒序。' : '邀请朋友加入，或由房主添加 AI 补位。'}</div>
     `;
     this.sheet.querySelector<HTMLButtonElement>('#btn-start')?.addEventListener('click', () => this.cb.onStart());
+  }
+
+  setHostSeat(seat: number): void { this.panels.setHostSeat(seat); }
+
+  /** 换局清除旧局交互和结算，普通重连保留未完成的选择。 */
+  resetGame(): void {
+    this.view = null;
+    this.panels.resetGame();
+    this.chat.reset();
+    this.setupTimer = null;
+    this.offers = [];
+    this.pickRequest = null;
+    this.pendingKey = this.pickedVertex = this.pickedRobberTile = null;
+    this.interaction = 'auto';
+    this.buildMode = null;
+    this.buildMenuOpen = false;
+    this.setupSig = this.discardSig = this.lastDice = '';
+    this.pick = emptyPick();
+    this.log = [];
+    this.logBox.innerHTML = '';
+    this.board.innerHTML = '';
+    this.tableEmpty.classList.remove('hidden');
+    this.settingsPanel.classList.add('hidden');
+    if (this.spinTimer !== null) clearInterval(this.spinTimer);
+    this.spinTimer = null;
   }
 
   hideOverlay(): void {
@@ -515,6 +537,7 @@ export class Ui {
     this.seq += 1;
     // ULS：WELCOME(带 view) / STATE 到达 = 已开局，竖屏时启用 CSS 自旋转底座
     this.panels.setInGame(true);
+    this.chat.show();
 
     // D-04：权威广播说了算 —— 强盗待办解除就回到 auto；有人未弃牌则暂停本地模式
     if (!view.pendingRobber || view.pendingDiscards.length > 0) {
@@ -557,7 +580,6 @@ export class Ui {
     this.paintRobberBar(view);
     this.paintDiscard(view);
     this.paintBuild();
-    this.paintTrade(view);
     this.paintOfferBar(view);
 
     // 有事件就让事件占住底栏（它更新鲜）；没有事件才用摆位提示填空
@@ -784,7 +806,7 @@ export class Ui {
         this.pendingKey = c.key;
         this.paintBoard();
         this.panels.showConfirm({
-          title: `确认摆位：村庄 + 道路（第 ${info.step + 1}/${info.total} 步）`,
+          title: `确认摆位：村庄 + 道路（第 ${setupStepLabel(info)} 步）`,
           detail: `路口 ${vertex} · 道路 ${c.key}；取消不会改变服务器`,
           onConfirm: () => {
             this.pendingKey = null;
@@ -893,10 +915,10 @@ export class Ui {
   }
 
   /** 退出建造模式：收面板、撤热区；若强盗待办还在就自动交还棋盘 */
-  private exitBuild(): void {
+  private exitBuild(interaction: 'auto' | 'build' = 'auto'): void {
     this.buildMode = null;
     this.buildMenuOpen = false;
-    this.interaction = 'auto';
+    this.interaction = interaction;
     this.paintBuild();
     if (this.view) {
       this.paintBoard();
@@ -911,11 +933,7 @@ export class Ui {
     this.buildMode = null;
     this.buildMenuOpen = false;
     this.paintBuild();
-    if (this.tradeOpen) {
-      this.tradeOpen = false;
-      this.paintTrade(view);
-      this.panels.close();
-    }
+    if (this.panels.currentMode === 'offers') this.panels.close();
     this.interaction = 'robber';
     this.pickedRobberTile = null;
     this.paintBoard();
@@ -1008,153 +1026,27 @@ export class Ui {
 
   // -------------------------------------------------------------- 交易
 
-  /**
-   * 服务端推来的报价快照（多条并存）。
-   * 阶段 C 只做协议适配：优先显示指向自己的第一条，并在横幅上标出总数；
-   * 完整的列表/详情抽屉属于阶段 D。
-   */
   setOffers(snapshot: OfferSnapshot, viewer: number): void {
     this.offers = snapshot.offers.slice();
-    const relevant = this.offers.filter((o) => o.to === viewer || o.from === viewer);
-    const incoming = relevant.filter((o) => o.to === viewer);
-    this.offer = incoming[0] ?? relevant[0] ?? this.offers[0] ?? null;
-    // 完整列表、倒计时、冷却与收件人视角转换由 panels 负责（指南 7.4）
     this.panels.setOffers(snapshot);
-    if (this.view) {
-      this.paintTrade(this.view);
-      this.paintOfferBar(this.view);
-    }
-    // 右栏「桌上的提议」数量镜像：OFFERS 快照到达也要同步（不只等 STATE 重绘）
+    if (this.view && this.view.viewer === viewer) this.paintOfferBar(this.view);
     syncShelf();
   }
 
-  /** 供自动化验收使用：直接展开交易面板 */
+  /** 底栏和自动化入口使用待处理报价抽屉中的同一份两步草稿。 */
   openTrade(): void {
-    if (!this.tradeOpen) this.toggleTrade();
+    const view = this.view;
+    if (!view || view.phase !== 'play' || view.pendingDiscards.length > 0) return;
+    if (this.panels.currentMode === 'offers') return;
+    this.exitBuild('build');  // 保留返回强盗任务的入口，暂停棋盘选点
+    this.panels.openFresh('offers');
   }
 
   private toggleTrade(): void {
-    const view = this.view;
-    if (!view || view.phase !== 'play') return;
-
-    this.interaction = 'build';   // D-04：交易/兑换期间也不让强盗待办接管棋盘
-    this.tradeOpen = !this.tradeOpen;
-    if (this.tradeOpen) {
-      // 三个面板同位置，开一个就关掉别的
-      this.exitBuild();
-      this.givePick = emptyPick();
-      this.getPick = emptyPick();
-      this.tradeTarget = -1;
-    }
-    this.paintTrade(view);
-    this.paintRobberBar(view);   // D-04：交易期间也要保留「返回强盗任务」入口
-    // 交易草稿放进侧抽屉：回合外也能打开（指南 P0：非当前玩家可向当前玩家报价）
-    if (this.tradeOpen) this.panels.open('trade');
-    else this.panels.close();
+    if (this.panels.currentMode === 'offers') this.panels.close();
+    else this.openTrade();
   }
 
-  private bump(pick: Pick, res: Resource, delta: number, max: number): Pick {
-    const next = Math.max(0, Math.min(max, (pick[res] ?? 0) + delta));
-    const out: Pick = { ...pick };
-    if (next === 0) delete out[res];
-    else out[res] = next;
-    return out;
-  }
-
-  /** 交易面板：选对象 + 两列资源（我给 / 我要），零对价也允许 */
-  private paintTrade(view: PlayerView): void {
-    // D-04：pendingRobber 不再禁用交易面板（指南 8.2）；弃牌锁仍暂停一切资源变更
-    if (!this.tradeOpen || view.phase !== 'play' || view.pendingDiscards.length > 0) {
-      this.tradePanel.classList.add('hidden');
-      if (this.tradePanel.innerHTML) this.tradePanel.innerHTML = '';
-      return;
-    }
-    this.tradePanel.classList.remove('hidden');
-
-    const others = view.players.filter((p) => p.index !== view.viewer);
-    if (this.tradeTarget < 0 || !others.some((p) => p.index === this.tradeTarget)) {
-      this.tradeTarget = others[0]?.index ?? -1;
-    }
-
-    const who = others
-      .map(
-        (p) =>
-          `<button data-to="${p.index}" class="${p.index === this.tradeTarget ? 'on' : ''}">${escapeHtml(p.name)}</button>`,
-      )
-      .join('');
-
-    const column = (pick: Pick, key: 'give' | 'get'): string =>
-      DISCARD_ORDER.map((res) => {
-        const held = view.me.resources[res] ?? 0;
-        const n = pick[res] ?? 0;
-        const max = key === 'give' ? held : 99;
-        return `
-          <div class="tp-row">
-            <div class="tp-res${res === 'wheat' ? ' light' : ''}" style="background:${TERRAIN_COLOR[res]}">${TERRAIN_SHORT[res]}</div>
-            <button class="tp-step" data-key="${key}" data-res="${res}" data-delta="-1" ${n <= 0 ? 'disabled' : ''}>−</button>
-            <span class="tp-num">${n}</span>
-            <button class="tp-step" data-key="${key}" data-res="${res}" data-delta="1" ${n >= max ? 'disabled' : ''}>+</button>
-          </div>`;
-      }).join('');
-
-    this.tradePanel.innerHTML = `
-      <div class="tp-title">交易</div>
-      <div class="tp-who">${who}</div>
-      <div class="tp-cols">
-        <div><div class="tp-col-title">我给</div>${column(this.givePick, 'give')}</div>
-        <div><div class="tp-col-title">我要</div>${column(this.getPick, 'get')}</div>
-      </div>
-      <div class="tp-foot">
-        <button class="btn ghost mini" id="trade-cancel">取消</button>
-        <button class="btn primary mini" id="trade-send">发出</button>
-      </div>
-    `;
-
-    this.tradePanel.querySelectorAll<HTMLButtonElement>('.tp-who button').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.tradeTarget = Number(btn.dataset.to);
-        this.paintTrade(view);
-      });
-    });
-
-    this.tradePanel.querySelectorAll<HTMLButtonElement>('.tp-step').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.key as 'give' | 'get';
-        const res = btn.dataset.res as Resource;
-        const delta = Number(btn.dataset.delta);
-        const max = key === 'give' ? (view.me.resources[res] ?? 0) : 99;
-        if (key === 'give') this.givePick = this.bump(this.givePick, res, delta, max);
-        else this.getPick = this.bump(this.getPick, res, delta, max);
-        this.paintTrade(view);
-      });
-    });
-
-    this.tradePanel
-      .querySelector<HTMLButtonElement>('#trade-cancel')
-      ?.addEventListener('click', () => {
-        this.tradeOpen = false;
-        this.paintTrade(view);
-      });
-
-    this.tradePanel
-      .querySelector<HTMLButtonElement>('#trade-send')
-      ?.addEventListener('click', () => {
-        if (this.tradeTarget < 0) return;
-        const give = { ...this.givePick };
-        const get = { ...this.getPick };
-        if (Object.keys(give).length === 0 && Object.keys(get).length === 0) {
-          this.say('这笔交易什么都没写', '交易');
-          return;
-        }
-        this.tradeOpen = false;
-        this.givePick = emptyPick();
-        this.getPick = emptyPick();
-        this.paintTrade(view);
-        this.cb.onOffer(this.tradeTarget, give, get);
-      });
-  }
-
-  /** 桌面上的报价横幅：被报价方可接受/拒绝，发起方可撤回 */
   /**
    * 棋盤上的常驻入口只显示未处理数量，不堆多条横幅（指南 7.4）。
    * 列表 / 详情 / 固定位置的接受按钮都在侧抽屉里，由 panels 渲染。
@@ -1271,7 +1163,7 @@ export class Ui {
     this.setupbar.innerHTML = `
       <div class="sb-head">
         <span class="sb-title">开局摆位 · 第 ${info.round} 轮</span>
-        <span class="sb-count">${info.step} / ${info.total}</span>
+        <span class="sb-count">${setupStepLabel(info)}</span>
       </div>
       <div class="sb-dots">${dots}</div>
       <div class="sb-hint${info.active ? ' mine' : ''}">${hint}</div>
@@ -1292,7 +1184,7 @@ export class Ui {
           : `轮到你摆位（第 ${info.round} 轮）：先点一个发亮的路口`,
       );
     } else {
-      setText(this.feedText, `等 ${playerName(view, info.seat)} 摆位 · ${info.step}/${info.total}`);
+      setText(this.feedText, `等 ${playerName(view, info.seat)} 摆位 · ${setupStepLabel(info)}`);
     }
   }
 
@@ -1387,10 +1279,11 @@ export class Ui {
     // 晴湾纸雕玩家 chip：名字首字头像 + 分数 + 手牌/发展卡数 + 成就 pill + 当前高亮。
     // 只用 PlayerView 的公开字段（handSize / devCardCount / score / badges），
     // 别人的手牌种类、隐藏胜利点、发展卡内容绝不进入视图。
+    const actor = actingSeat(view);
     const rows = view.players.map((p) => {
       const color = PLAYER_HEX[p.color];
       const light = isLight(p.color);
-      const isCurrent = view.phase !== 'ended' && view.current === p.index;
+      const isCurrent = view.phase !== 'ended' && actor === p.index;
       const warn = p.handSize >= 8;
       let bars = '';
       for (let i = 0; i < 10; i++) bars += `<i class="${i < p.score ? 'on' : ''}"></i>`;
@@ -1503,17 +1396,16 @@ export class Ui {
   }
 
   private paintTurn(view: PlayerView): void {
-    const current = view.players[view.current];
+    const current = view.players[actingSeat(view)];
     const color = current ? PLAYER_HEX[current.color] : '#B9A48C';
     this.turnAva.style.setProperty('--c', color);
     this.turnAva.classList.toggle('light', current ? isLight(current.color) : false);
     setText(this.turnAva, current ? current.name.slice(0, 1) : '·');
 
-    if (view.phase === 'setup' && view.setup) {
-      const perRound = view.players.length;
-      const round = view.setup.step < perRound ? 1 : 2;
-      setText(this.turnText, `摆位 · 第 ${round} 轮 · 轮到 ${playerName(view, view.setup.seat)}`);
-      setText(this.phaseFlag, `摆位 ${view.setup.step} / ${perRound * 2}`);
+    const setup = setupInfo(view);
+    if (setup) {
+      setText(this.turnText, `摆位 · 第 ${setup.round} 轮 · 轮到 ${playerName(view, setup.seat)}`);
+      setText(this.phaseFlag, `摆位 ${setupStepLabel(setup)}`);
     } else if (view.phase === 'ended') {
       setText(this.turnText, view.winner !== null ? `${playerName(view, view.winner)} 获胜` : '对局结束');
       setText(this.phaseFlag, '已结束');

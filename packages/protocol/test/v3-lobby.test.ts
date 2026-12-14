@@ -123,7 +123,7 @@ describe('服务端 → 客户端：权威快照与计时', () => {
 
   it('WELCOME 带 lobby/map/timer/settings 权威快照', () => {
     const msg: ServerMessage = {
-      t: 'WELCOME', roomId: 'main', seat: 0, capacity: 6, players: [], view: null,
+      t: 'WELCOME', roomId: 'main', seat: 0, capacity: 6, players: [], view: null, reconnectToken: 'test-lobby',
       snapshot: { offers: [], version: 0, serverTime: 1000, nextSendAt: {} }, stateSeq: 0,
       lobby, map, timer, settings: { setupGrant: true },
     };

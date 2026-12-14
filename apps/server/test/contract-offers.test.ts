@@ -24,9 +24,12 @@ function fixture(capacity = 3) {
     ...FIXTURE_ROOM_OPTIONS, capacity, now: () => clock, board: buildBoard(MAP_4P),
   });
   const sockets: FakeSocket[] = [];
+  const tokens: string[] = [];
   for (const name of NAMES.slice(0, capacity)) {
     const s = new FakeSocket(name);
-    expect(room.join(name, s).ok).toBe(true);
+    const joined = room.join(name, s);
+    if (!joined.ok) throw new Error(joined.reason);
+    tokens.push(joined.reconnectToken);
     sockets.push(s);
   }
   driveSetup(room);
@@ -35,7 +38,7 @@ function fixture(capacity = 3) {
   }
   return {
     room,
-    sockets,
+    sockets, tokens,
     now: () => clock,
     advance: (ms: number) => { clock += ms; },
   };
@@ -134,13 +137,13 @@ describe('第 7.2 节：服务端时钟、冷却与过期', () => {
   });
 
   it('刷新/重连不绕过冷却；撤回不退还冷却', () => {
-    const { room, sockets, advance } = fixture();
+    const { room, sockets, tokens, advance } = fixture();
     const id = okId(room.makeOffer(0, 1, { wood: 1 }, {}));
     room.cancelOffer(0, id);
     expect(failReason(room.makeOffer(0, 1, { wood: 2 }, {}))).toBe('OFFER_COOLDOWN');
 
     room.leave(0);
-    room.reconnect(0, new FakeSocket('甲-重连'));
+    expect(room.join('甲', new FakeSocket('甲-重连'), tokens[0]).ok).toBe(true);
     expect(failReason(room.makeOffer(0, 1, { wood: 2 }, {}))).toBe('OFFER_COOLDOWN');
     expect(sockets).toHaveLength(3);
     advance(OFFER_SEND_COOLDOWN_MS);
